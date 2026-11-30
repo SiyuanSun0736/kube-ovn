@@ -1514,12 +1514,16 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		routes = append(routes, request.Route{Destination: "::/0", Gateway: net1V6Gateway})
 	}
 	// TODO:// check NAD if has ipam to disable ipam
-	if !gw.Spec.NoDefaultEIP {
+	switch {
+	case !gw.Spec.NoDefaultEIP:
 		if err = setPodRoutesAnnotation(templateAnnotations, net1Subnet.Spec.Provider, routes); err != nil {
 			klog.Error(err)
 			return nil, err
 		}
-	} else if !util.IsOvnProvider(net1Subnet.Spec.Provider) {
+	case util.IsOvnProvider(net1Subnet.Spec.Provider):
+		// Let the Pod controller create the OVN port, but never allocate an address for this attachment.
+		templateAnnotations[util.VpcNatGatewayNoIPAMAttachment] = externalNadNamespace + "/" + externalNadName
+	default:
 		// Legacy macvlan attachments without an IPAM delegate need no kube-ovn allocation.
 		templateAnnotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, net1Subnet.Spec.Provider)] = "true"
 	}

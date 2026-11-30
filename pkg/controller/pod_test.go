@@ -2134,3 +2134,45 @@ func TestSubnetLookupKeepsConflistProvider(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "wan.default", subnet.Spec.Provider)
 }
+
+func TestNatGatewayExternalAttachmentIPAM(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		noDefaultEIP, disableIPAM, wantNoIP bool
+	}{
+		{"gateway_only", true, false, true},
+		{"nad_only", false, true, true},
+		{"both", true, true, true},
+		{"neither", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lan := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "lan"}, Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider}}
+			wan := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "external"}, Spec: kubeovnv1.SubnetSpec{Provider: "wan.default.ovn"}}
+			config := `{"type":"kube-ovn"}`
+			if tc.disableIPAM {
+				config = `{"type":"kube-ovn","disableIPAM":true}`
+			}
+			nad := &nadv1.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "wan", Namespace: "default"}, Spec: nadv1.NetworkAttachmentDefinitionSpec{Config: config}}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{lan, wan}, NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad}})
+			require.NoError(t, err)
+			c := fc.fakeController
+			gw := &kubeovnv1.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw"}, Spec: kubeovnv1.VpcNatGatewaySpec{Subnet: lan.Name, LanIP: "10.0.0.2", ExternalSubnets: []string{wan.Name}, NoDefaultEIP: tc.noDefaultEIP}}
+			sts, err := c.genNatGwStatefulSet(gw, nil, 0)
+			require.NoError(t, err)
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "gw-0", Namespace: "default", Annotations: sts.Spec.Template.Annotations}}
+			require.Equal(t, gw.Spec.LanIP, pod.Annotations[util.IPAddressAnnotation])
+			nets, err := c.getPodAttachmentNet(pod)
+			require.NoError(t, err)
+			require.Len(t, nets, 1)
+			require.Equal(t, tc.wantNoIP, nets[0].DisableIPAM)
+			if tc.wantNoIP {
+				c.ipam = nil // No allocator may be consulted, even for a single address family.
+				v4, v6, mac, _, err := c.acquireAddress(pod, nets[0])
+				require.NoError(t, err)
+				require.Empty(t, v4)
+				require.Empty(t, v6)
+				require.NotEmpty(t, mac)
+			}
+		})
+	}
+}

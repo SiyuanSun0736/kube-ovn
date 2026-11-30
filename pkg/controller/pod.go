@@ -2197,7 +2197,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				Subnet:             subnet,
 				IsDefault:          isDefault,
 				AllowLiveMigration: allowLiveMigration,
-				DisableIPAM:        disableIPAM,
+				DisableIPAM:        disableIPAM || pod.Annotations[util.VpcNatGatewayNoIPAMAttachment] == attach.Namespace+"/"+attach.Name,
 				MacRequest:         attach.MacRequest,
 				IPRequest:          strings.Join(attach.IPRequest, ","),
 			}
