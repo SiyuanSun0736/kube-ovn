@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
+	cnitypes "github.com/containernetworking/cni/pkg/types"
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/logging"
 	multustypes "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
@@ -81,26 +83,22 @@ func (c *Controller) StartNetAttachInformerFactory(ctx context.Context) {
 }
 
 func loadNetConf(bytes []byte) (*multustypes.DelegateNetConf, error) {
-	delegateConf := &multustypes.DelegateNetConf{}
-	if err := json.Unmarshal(bytes, &delegateConf.Conf); err != nil {
+	var config struct {
+		cnitypes.PluginConf
+		Plugins []*json.RawMessage `json:"plugins"`
+	}
+	if err := json.Unmarshal(bytes, &config); err != nil {
 		return nil, logging.Errorf("LoadDelegateNetConf: error unmarshalling delegate config: %v", err)
 	}
-
-	if delegateConf.Conf.Type == "" {
-		// The Multus list loader indexes Plugins[0] without checking for an empty list.
-		if err := json.Unmarshal(bytes, &delegateConf.ConfList); err != nil {
+	delegateConf := &multustypes.DelegateNetConf{Conf: config.PluginConf}
+	if config.Type == "" {
+		// Multus and its callers dereference plugin entries directly.
+		if len(config.Plugins) == 0 || slices.Contains(config.Plugins, nil) {
+			return nil, errors.New("NAD config requires a non-empty list of plugin objects")
+		}
+		if err := multustypes.LoadDelegateNetConfList(bytes, delegateConf); err != nil {
 			return nil, logging.Errorf("LoadDelegateNetConf: failed with: %v", err)
 		}
-		if len(delegateConf.ConfList.Plugins) == 0 {
-			return nil, errors.New("NAD config requires a plugin type or a non-empty plugins list")
-		}
-		for _, plugin := range delegateConf.ConfList.Plugins {
-			if plugin == nil || plugin.Type == "" {
-				return nil, errors.New("missing NAD plugin type")
-			}
-		}
-		delegateConf.ConfListPlugin = true
-		delegateConf.Name = delegateConf.ConfList.Name
 	}
 	return delegateConf, nil
 }
