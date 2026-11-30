@@ -32,8 +32,7 @@ var tcEIPFilterNames = []string{tcEIPFilterName, tcEIPLegacyFilterName}
 type bpfEipTarget struct {
 	Ifindex       uint32
 	TargetMAC     [6]byte
-	IsVeth        uint8
-	Pad           uint8
+	Pad           [2]byte
 	ParentIfindex uint32
 }
 
@@ -219,9 +218,6 @@ func (m *linuxTCManager) addEIP(ip net.IP, target TCRedirectTarget) error {
 
 	// #nosec G115 - validTCRedirectTarget validates target interface indices
 	bpfTarget := bpfEipTarget{Ifindex: uint32(target.TargetIfindex), ParentIfindex: uint32(target.ParentIfindex)}
-	if target.IsVeth {
-		bpfTarget.IsVeth = 1
-	}
 	copy(bpfTarget.TargetMAC[:], target.TargetMAC)
 	var old bpfEipTarget
 	if err = targetMap.Lookup(key, &old); err == nil {

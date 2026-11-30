@@ -129,23 +129,6 @@ func TestTCNonEIPContinuesClassification(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint32(7), result, "EIP must redirect")
 		require.Equal(t, target.TargetMAC[:], out[:6])
-
-		// 同一份带标签的 EIP 报文仅在目标为 veth 时剥除 VLAN。
-		tagged := append([]byte{}, packet[:12]...)
-		tagged = append(tagged, 0x81, 0x00, 0x00, 0x64)
-		tagged = append(tagged, packet[12:]...)
-		for _, isVeth := range []uint8{0, 1} {
-			target.IsVeth = isVeth
-			require.NoError(t, m.Put(key, target))
-			result, out, err := coll.Programs["tc_eip_ingress"].Test(tagged)
-			require.NoError(t, err)
-			require.Equal(t, uint32(7), result)
-			want := tagged
-			if isVeth == 1 {
-				want = packet
-			}
-			require.Equal(t, want[6:], out[6:])
-		}
 	}
 }
 
@@ -429,8 +412,7 @@ func TestBPFEipTargetMemoryLayout(t *testing.T) {
 	// 2. 字段偏移严格对齐
 	require.Equal(t, uintptr(0), unsafe.Offsetof(target.Ifindex), "Ifindex offset mismatch")
 	require.Equal(t, uintptr(4), unsafe.Offsetof(target.TargetMAC), "TargetMAC offset mismatch")
-	require.Equal(t, uintptr(10), unsafe.Offsetof(target.IsVeth), "IsVeth offset mismatch")
-	require.Equal(t, uintptr(11), unsafe.Offsetof(target.Pad), "Pad offset mismatch")
+	require.Equal(t, uintptr(10), unsafe.Offsetof(target.Pad), "Pad offset mismatch")
 	require.Equal(t, uintptr(12), unsafe.Offsetof(target.ParentIfindex), "ParentIfindex offset mismatch")
 }
 

@@ -12,8 +12,6 @@ type TCRedirectTarget struct {
 	ParentIfindex int
 	// TargetMAC 是目标网关 Pod 内部外部网卡的真实硬件 MAC 地址
 	TargetMAC net.HardwareAddr
-	// IsVeth 标识宿主侧目标为 veth-pair。
-	IsVeth bool
 }
 
 // TCManager 接口定义了宿主机物理网卡 eBPF TC 分类器生命周期管理与 BPF Map 路由状态同步能力
