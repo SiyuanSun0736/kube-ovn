@@ -51,6 +51,18 @@ func (c *Controller) enqueueUpdateVpc(oldObj, newObj any) {
 	oldVpc := oldObj.(*kubeovnv1.Vpc)
 	newVpc := newObj.(*kubeovnv1.Vpc)
 
+	if oldVpc.Status.BFDPort.Name != newVpc.Status.BFDPort.Name || oldVpc.Status.BFDPort.IP != newVpc.Status.BFDPort.IP {
+		c.addOrUpdateVpcQueue.Add(newVpc.Name)
+		gws, err := c.vpcNatGatewayLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("list NAT gateways for VPC %s BFD port change: %v", newVpc.Name, err)
+		}
+		for _, gw := range gws {
+			if gw.Spec.Vpc == newVpc.Name && gw.Spec.LanBFD && gw.DeletionTimestamp == nil {
+				c.enqueueAddOrUpdateVpcNatGwByName(gw.Name, "BFD port changed")
+			}
+		}
+	}
 	// Dependency recovery is event-driven (CODE_STYLE.md): once a VPC key is in the cache, wake
 	// the pods waiting for it instead of leaving them to queue backoff. Imported VPCs included.
 	if !util.IsValidTunnelKey(oldVpc.Status.TunnelKey) && util.IsValidTunnelKey(newVpc.Status.TunnelKey) {
@@ -127,6 +139,9 @@ func (c *Controller) handleDelVpc(vpc *kubeovnv1.Vpc) error {
 		return err
 	}
 
+	if err := c.pruneSNATBFD(vpc.Name, nil); err != nil {
+		return err
+	}
 	// clean up vpc last policies cached
 	c.vpcLastPoliciesMap.Delete(vpc.Name)
 
@@ -534,6 +549,7 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		policyRouteLogical                                         []*ovnnb.LogicalRouterPolicy
 	)
 
+	sessions := map[string]string{}
 	if vpc.Name == c.config.ClusterRouter {
 		lastPolicies, _ := c.vpcLastPoliciesMap.Load(vpc.Name)
 		policyRouteExisted = reversePolicies(lastPolicies)
@@ -545,8 +561,18 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 			klog.Errorf("failed to get vpc %s policy route list, %v", vpc.Name, err)
 			return err
 		}
+		desiredPolicies, err := c.resolveSNATPolicies(vpc, sessions)
+		if err != nil {
+			klog.Errorf("resolve VPC %s SNAT policy routes: %v", vpc.Name, err)
+			return err
+		}
 		// diff vpc policy route
-		policyRouteNeedDel, policyRouteNeedAdd = diffPolicyRouteWithLogical(policyRouteLogical, vpc.Spec.PolicyRoutes)
+		// Keep the OVN row installed while replacing its healthy ECMP membership.
+		// Delete followed by create would transiently expose a lower-priority route.
+		if err = c.updateSNATPolicyMembers(vpc.Name, policyRouteLogical, desiredPolicies, sessions); err != nil {
+			return err
+		}
+		policyRouteNeedDel, policyRouteNeedAdd = diffPolicyRouteWithLogical(policyRouteLogical, desiredPolicies)
 	}
 	// delete policies non-exist
 	for _, item := range policyRouteNeedDel {
@@ -559,11 +585,16 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 	// add new policies
 	for _, item := range policyRouteNeedAdd {
 		klog.Infof("add policy route for router: %s, match %s, action %s, nexthop %s, externalID %v", vpc.Name, item.Match, string(item.Action), item.NextHopIP, externalIDs)
-		if err = c.addPolicyRouteToVpc(vpc.Name, item, externalIDs); err != nil {
+		if err = c.addPolicyRouteToVpc(vpc.Name, item, externalIDs, snatPolicySessions(item, sessions)...); err != nil {
 			return err
 		}
 	}
 
+	if vpc.Spec.BFDPort.IsEnabled() || vpc.Status.BFDPort.Name != "" || slices.ContainsFunc(policyRouteLogical, func(p *ovnnb.LogicalRouterPolicy) bool { return p.ExternalIDs[snatBFDOwner] == vpc.Name }) {
+		if err := c.pruneSNATBFD(vpc.Name, sessions); err != nil {
+			return err
+		}
+	}
 	// Subnets wait for Standby and pods take this key as their tunnel_key, so sync it before the
 	// status patch below marks the VPC Standby. A brand-new router may not have a SB
 	// Datapath_Binding yet; the error requeues and every step above is idempotent.
@@ -857,7 +888,7 @@ func (c *Controller) reconcileVpcBfdLRP(vpc *kubeovnv1.Vpc) (string, []string, e
 	return portName, nodeNames, nil
 }
 
-func (c *Controller) addPolicyRouteToVpc(vpcName string, policy *kubeovnv1.PolicyRoute, externalIDs map[string]string) error {
+func (c *Controller) addPolicyRouteToVpc(vpcName string, policy *kubeovnv1.PolicyRoute, externalIDs map[string]string, sessions ...string) error {
 	var (
 		nextHops []string
 		err      error
@@ -867,7 +898,11 @@ func (c *Controller) addPolicyRouteToVpc(vpcName string, policy *kubeovnv1.Polic
 		nextHops = strings.Split(policy.NextHopIP, ",")
 	}
 
-	if err = c.OVNNbClient.AddLogicalRouterPolicy(vpcName, policy.Priority, policy.Match, string(policy.Action), nextHops, nil, externalIDs); err != nil {
+	if len(sessions) > 0 {
+		externalIDs = maps.Clone(externalIDs)
+		externalIDs[snatBFDOwner] = vpcName
+	}
+	if err = c.OVNNbClient.AddLogicalRouterPolicy(vpcName, policy.Priority, policy.Match, string(policy.Action), nextHops, sessions, externalIDs); err != nil {
 		klog.Errorf("add policy route to vpc %s failed, %v", vpcName, err)
 		return err
 	}
@@ -1168,6 +1203,15 @@ func (c *Controller) formatVpc(vpc *kubeovnv1.Vpc) (*kubeovnv1.Vpc, error) {
 	}
 
 	for _, route := range vpc.Spec.PolicyRoutes {
+		if len(route.SNATRules) > 0 || route.StatelessEIP != "" {
+			if err := util.ValidateSNATPolicyRoute(route); err != nil {
+				return nil, err
+			}
+			if vpc.Name == c.config.ClusterRouter {
+				return nil, errors.New("SNAT shard routes require a custom VPC")
+			}
+			continue
+		}
 		if route.Action != kubeovnv1.PolicyRouteActionReroute {
 			if route.NextHopIP != "" {
 				route.NextHopIP = ""

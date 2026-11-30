@@ -319,3 +319,15 @@ func GenMacvlanIfaceName(master string) (string, error) {
 	h.Write([]byte(master))
 	return fmt.Sprintf("%s%08x", MacvlanLinkPrefix, h.Sum32()), nil
 }
+
+// NatGatewayInstance identifies a specific running NAT container, not just its Pod.
+func NatGatewayInstance(p *corev1.Pod) string {
+	if p.UID != "" {
+		for _, s := range p.Status.ContainerStatuses {
+			if s.Name == "vpc-nat-gw" && s.ContainerID != "" && s.State.Running != nil {
+				return string(p.UID) + "/" + s.ContainerID
+			}
+		}
+	}
+	return ""
+}

@@ -404,6 +404,24 @@ func ValidateCidrConflict(subnet kubeovnv1.Subnet, subnetList []kubeovnv1.Subnet
 	return nil
 }
 
+// ValidateSNATPolicyRoute validates the opt-in sharded egress next-hop source.
+func ValidateSNATPolicyRoute(route *kubeovnv1.PolicyRoute) error {
+	if route.StatelessEIP != "" && len(route.SNATRules) > 0 {
+		return errors.New("statelessEIP and snatRules are mutually exclusive")
+	}
+	if route.Action != kubeovnv1.PolicyRouteActionReroute || route.NextHopIP != "" {
+		return errors.New("snatRules requires reroute without nextHopIP")
+	}
+	seen := make(map[string]bool, len(route.SNATRules))
+	for _, name := range route.SNATRules {
+		if name == "" || seen[name] {
+			return fmt.Errorf("empty or duplicate SNAT rule %q", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
 func ValidateVpc(vpc *kubeovnv1.Vpc) error {
 	for _, item := range vpc.Spec.StaticRoutes {
 		if item.Policy != "" && item.Policy != kubeovnv1.PolicyDst && item.Policy != kubeovnv1.PolicySrc {
@@ -425,6 +443,12 @@ func ValidateVpc(vpc *kubeovnv1.Vpc) error {
 	}
 
 	for _, item := range vpc.Spec.PolicyRoutes {
+		if len(item.SNATRules) > 0 || item.StatelessEIP != "" {
+			if err := ValidateSNATPolicyRoute(item); err != nil {
+				return err
+			}
+			continue
+		}
 		if item.Action != kubeovnv1.PolicyRouteActionReroute &&
 			item.Action != kubeovnv1.PolicyRouteActionAllow &&
 			item.Action != kubeovnv1.PolicyRouteActionDrop {

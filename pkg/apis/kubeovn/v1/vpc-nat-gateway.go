@@ -60,6 +60,10 @@ type VpcNatGatewaySpec struct {
 	Affinity    corev1.Affinity     `json:"affinity"`
 	// QoS policy name to apply to the NAT gateway
 	QoSPolicy string `json:"qosPolicy"`
+	// LanBFD enables a BFD responder on the IPv4 LAN IP for SNAT shard policy routes.
+	LanBFD bool `json:"lanBFD,omitempty"`
+	// StatelessMirrorEIP opts this gateway into forwarding one routed IPv4 EIP owned by another gateway.
+	StatelessMirrorEIP string `json:"statelessMirrorEIP,omitempty"`
 	// BGP speaker configuration
 	BgpSpeaker VpcBgpSpeaker `json:"bgpSpeaker"`
 	// Static routes for the NAT gateway
@@ -144,7 +148,10 @@ type VpcBgpSpeaker struct {
 
 // TODO: Consider removing redundant Status fields since statefulset template changes always trigger Pod recreation.
 type VpcNatGatewayStatus struct {
-	QoSPolicy string `json:"qosPolicy" patchStrategy:"merge"`
+	// MirrorBinding identifies the exact EIP and Pod/container instance programmed by the mirror reconciler.
+	PrimaryBinding string `json:"primaryBinding,omitempty"`
+	MirrorBinding  string `json:"mirrorBinding,omitempty"`
+	QoSPolicy      string `json:"qosPolicy" patchStrategy:"merge"`
 	// HairpinSNAT is the state of the lanIP fallback currently programmed on the gateway Pod,
 	// "enable" or "disable" (see Spec.EnableLanIPAsHairpinSNAT), or "unsupported" when that Pod
 	// runs a gateway script that cannot switch it, in which case the Spec field only takes
@@ -170,7 +177,10 @@ type Route struct {
 }
 
 func (s *VpcNatGatewayStatus) Bytes() ([]byte, error) {
-	bytes, err := json.Marshal(s)
+	snapshot := *s
+	snapshot.PrimaryBinding = ""
+	snapshot.MirrorBinding = "" // independently patched, never replay a cached acknowledgement
+	bytes, err := json.Marshal(snapshot)
 	if err != nil {
 		return nil, err
 	}

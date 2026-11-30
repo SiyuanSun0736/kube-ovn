@@ -258,3 +258,62 @@ notrack 绕过了 conntrack defrag，UDP 大包分片中除首片外的报文不
 
 入向 ICMP unreachable / frag-needed 报文的外层 IP 会被改写，但内嵌载荷里的原始 IP 不做翻译。TCP 由 forward 链的 MSS 钳制避免分片，UDP 需由应用层控制包长不超过 MTU。
 
+
+### 自定义 VPC 的 IPv4 出向 SNAT 分片多活
+
+在不同节点部署两个 `VpcNatGateway`（用 `spec.selector` 或 affinity 约束故障域），每个网关独占一个不同的 EIP。
+为同一内部 IPv4 CIDR 建立两条 `IptablesSnatRule`，各引用本分片 EIP。沿用原有单网关的公网路由/BGP 宣告；
+**不要**让两台网关宣告彼此的 EIP，也不要手动扩容各自的 StatefulSet。无需引入其他 CNI 配置。
+
+在自定义 VPC 的 `spec.policyRoutes` 中引用规则名，而不是写死网关 LAN 地址。例如仅对一个外部目标做灰度：
+
+```yaml
+policyRoutes:
+  - priority: 21000
+    match: "ip4.src == 10.20.0.0/24 && ip4.dst == 198.51.100.10"
+    action: reroute
+    snatRules: [wan-a-snat, wan-b-snat]
+```
+
+每条规则都必须覆盖 match 中的源地址；不要匹配东西向、DNAT 回程或集群服务流量。先升级 CRD、controller 和网关脚本，
+再添加策略。未设置 `snatRules` 的策略仍使用原来的 `nextHopIP`。选用分片策略后，controller 等待 Pod Ready、
+网关初始化、EIP 和 SNAT 状态就绪，并在实际网关容器中检查公网地址和默认路由，才将该实例的 LAN IP 加入 ECMP。
+Pod 换代/容器重启后需重新确认；所有成员不可用时，该条匹配转换为 `drop` 而不是删除策略。
+
+这是 **不同 EIP 的出向多活**：回包按出向 SNAT 后的公网地址回到持有 conntrack 的网关。
+故障时存活分片可建立新连接，但原公网身份不会漂移、已有连接不保证保留。
+它不提供同一 EIP 的多点 Anycast，也不复制 DNAT/FIP 规则或 conntrack 状态。
+
+### IPv4 LAN BFD 与公网 FIP / 独占 DNAT 双节点转发
+
+分开配置两类流量：有状态 SNAT 仍然每个网关使用不同 EIP；无状态公网映射只分配一个 EIP，另一个网关镜像它的双向改写规则，不在 `net1` 再绑地址、不发 GARP。该模式使用两个独立的单副本网关，不要扩容 StatefulSet。
+
+* **LAN BFD**：在自定义 VPC 启用 `spec.bfdPort`（指定集群可用的 IPv4 地址和节点），两台网关配置不同的静态 `spec.lanIp` 并设 `spec.lanBFD: true`。操作者需将 Pod 分别调度到两个节点。Pod 中的 `bfdd` 绑定 LAN 地址，`/32` 对端路由经 LAN 子网网关。Controller 为动态策略的每个已编程下一跳绑定 OVN `bfd_sessions`；这是内侧 OVN 链路探测，不是上联 BGP/BFD。未开启此选项时仍使用 Pod 和数据面就绪检查。
+* **公网镜像**：先升级 CRD、controller、节点 speaker 和两台网关脚本。两台网关必须是同 VPC、同内网子网、同 namespace、同 `.ovn` 外部 VLAN 的 `stateless-nft` 网关。节点 speaker 均需开启 `node-route-eip-mode` 与 TC redirect；外部网络要支持两个节点宣告同一 `/32`。两个网关自身必须已有可用的公网默认路由和返回后端的内网路由，可复用各自 SNAT 出口；只有未编号网卡、没有可用下一跳时不会宣告。上联 ECMP、节点放置和路由不由这个选项部署。
+* **支持范围**：镜像网关一次接受一个 EIP，该 EIP 必须只绑定一条 IPv4 FIP 或一条独占 TCP/UDP DNAT。不能混用 SNAT、share-DNAT、ClusterIP、EIP QoS 或网关内 BGP speaker；此模式不复制内网 hairpin 或 Service 会话状态。镜像网关不要另挂 FIP/DNAT。CR 被删除、映射未就绪（包括主网关重放期间）或不再符合条件时，停止镜像，不保证零中断。
+
+示例字段（分别合入现有资源，外部测试客户端为 `198.51.100.20`）：
+
+```yaml
+# IptablesEIP/public-web，保留现有 BGP 宣告 annotation 和 externalSubnet
+spec:
+  natGwDp: gw-a
+  statelessMirrorGateway: gw-b
+---
+# VpcNatGateway/gw-b，主网关 gw-a 也须使用 stateless-nft
+spec:
+  dataplaneMode: stateless-nft
+  statelessMirrorEIP: public-web
+  lanBFD: true
+---
+# Vpc/tenant：例为后端 10.20.0.10:8080 的独占 DNAT 回包；FIP 不限定四层端口。
+# 明确选择外部目的，优先级高于普通 SNAT，避免匹配东西向流量。
+spec:
+  policyRoutes:
+    - priority: 21100
+      match: "ip4.src == 10.20.0.10 && tcp.src == 8080 && ip4.dst == 198.51.100.20"
+      action: reroute
+      statelessEIP: public-web
+```
+
+先配置镜像接收端，准备双节点 TC 和出向路由，再切换 EIP（启用时两端验证完成前可能短暂撤告）。该策略不能同时指定 `snatRules` 或 `nextHopIP`；无可用成员时只丢弃匹配流量。回退时先恢复原先指向主网关的回程策略，再清除 EIP 和镜像网关的双向引用。隔离网络测试 `nat_gateway_mirror_netns_test.sh` 用显式路由分别模拟公网与 VPC 的选路，可验证不对称请求/回包；它不是实网 BGP/BFD 验收。

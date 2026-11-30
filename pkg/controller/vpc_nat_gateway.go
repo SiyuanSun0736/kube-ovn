@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"reflect"
 	"regexp"
@@ -620,7 +621,7 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// Handle StatefulSet update if needed
 	// WARNING: Updating the StatefulSet Pod template triggers NAT GW Pod recreation.
 	// TODO: support hot update of runtime Pod annotations directly via patch
-	if gwChanged || needRestartRecovery {
+	if gwChanged || needRestartRecovery || natGwBFDSidecarChanged(oldSts, newSts) {
 		podTemplateChanged := !reflect.DeepEqual(oldSts.Spec.Template, newSts.Spec.Template)
 		klog.Warningf("updating NAT gateway StatefulSet %s/%s: gateway spec changed=%t, restart recovery=%t, container restart count=%d, pod template changed=%t; a changed pod template triggers Pod recreation",
 			newSts.Namespace, newSts.Name, gwChanged, needRestartRecovery, natGwPodContainerRestartCount, podTemplateChanged)
@@ -690,6 +691,11 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 		}
 	}
 
+	if gw.Spec.StatelessMirrorEIP != "" || gw.Status.MirrorBinding != "" || gw.Status.PrimaryBinding != "" {
+		if err := c.syncStatelessMirror(gw, pod); err != nil {
+			return err
+		}
+	}
 	// Return backfillErr last so the StatefulSet work above is always attempted,
 	// but the work queue still retries with rate-limited backoff if backfill failed.
 	return backfillErr
@@ -1386,6 +1392,22 @@ func (c *Controller) GetSubnetProvider(subnetName string) (string, error) {
 	return subnet.Spec.Provider, nil
 }
 
+func natGwBFDSidecarChanged(oldSts, newSts *v1.StatefulSet) bool {
+	find := func(sts *v1.StatefulSet) string {
+		for _, container := range sts.Spec.Template.Spec.Containers {
+			if container.Name == "bfdd" {
+				for _, e := range container.Env {
+					if e.Name == "BFD_PEER_IPS" {
+						return e.Value
+					}
+				}
+			}
+		}
+		return ""
+	}
+	return find(oldSts) != find(newSts)
+}
+
 func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1.StatefulSet, natGwPodContainerRestartCount int32) (*v1.StatefulSet, error) {
 	externalNadNamespace, externalNadName, err := c.getExternalSubnetNad(gw)
 	if err != nil {
@@ -1446,10 +1468,27 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		return nil, err
 	}
 
+	var bfdPeer string
+	if gw.Spec.LanBFD {
+		if ip, err := netip.ParseAddr(gw.Spec.LanIP); err != nil || !ip.Is4() {
+			return nil, fmt.Errorf("NAT gateway %s: lanBFD requires an explicit IPv4 lanIp, got %q", gw.Name, gw.Spec.LanIP)
+		}
+		vpc, err := c.vpcsLister.Get(gw.Spec.Vpc)
+		if err != nil {
+			return nil, err
+		}
+		bfdPeer = natGatewayBFDPeer(vpc)
+		if bfdPeer == "" || eth0V4Gateway == "" {
+			return nil, fmt.Errorf("NAT gateway %s: IPv4 BFD port in VPC %s or LAN gateway in subnet %s not ready", gw.Name, vpc.Name, gw.Spec.Subnet)
+		}
+	}
 	// Add routes to join the services (is this still needed?)
 	// It seems like the script inside the NAT GW already does that
 	v4ClusterIPRange, v6ClusterIPRange := util.SplitStringIP(c.config.ServiceClusterIPRange)
 	routes := make([]request.Route, 0, 2)
+	if bfdPeer != "" {
+		routes = append(routes, request.Route{Destination: bfdPeer + "/32", Gateway: eth0V4Gateway})
+	}
 	if eth0V4Gateway != "" && v4ClusterIPRange != "" {
 		routes = append(routes, request.Route{Destination: v4ClusterIPRange, Gateway: eth0V4Gateway})
 	}
@@ -1588,6 +1627,14 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		},
 	}
 
+	if bfdPeer != "" {
+		// Use the Kube-OVN image (not the NAT script image). Bind the actual LAN
+		// address even when Kubernetes reports a different primary CNI Pod IP.
+		bfdd := vpcEgressGatewayContainerBFDD(c.config.Image, bfdPeer, 1000, 1000, 3)
+		bfdd.VolumeMounts = nil
+		bfdd.Env[0] = corev1.EnvVar{Name: "POD_IPS", Value: gw.Spec.LanIP}
+		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, bfdd)
+	}
 	// BGP speaker is enabled on this instance, add a BGP speaker to the statefulset
 	if gw.Spec.BgpSpeaker.Enabled {
 		// We need to connect to the K8S API to make the BGP speaker work, this implies a ServiceAccount

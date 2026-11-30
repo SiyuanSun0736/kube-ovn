@@ -503,6 +503,10 @@ spec:
                 qosPolicy:
                   type: string
                   description: QoS policy applied to the NAT gateway
+                primaryBinding:
+                  type: string
+                mirrorBinding:
+                  type: string
                 hairpinSnat:
                   type: string
                   description: State of the lanIP fallback hairpin SNAT programmed on the NAT gateway (enable, disable, or unsupported when the running gateway image cannot switch it)
@@ -859,6 +863,10 @@ spec:
                 qosPolicy:
                   type: string
                   description: QoS policy name to apply to the NAT gateway
+                statelessMirrorEIP:
+                  type: string
+                lanBFD:
+                  type: boolean
                 noDefaultEIP:
                   type: boolean
                   description: Disable default EIP assignment
@@ -1898,6 +1906,8 @@ spec:
                 natGwDp:
                   type: string
                   description: NAT gateway datapath where the EIP is assigned
+                statelessMirrorGateway:
+                  type: string
                 qosPolicy:
                   type: string
                   description: QoS policy name to apply to the EIP
@@ -2211,6 +2221,9 @@ spec:
                 natGwDp:
                   type: string
                   description: NAT gateway datapath where the SNAT rule is configured
+                appliedInstance:
+                  type: string
+                  description: Gateway container on which this SNAT rule was installed
                 redo:
                   type: string
                   description: Redo operation status
@@ -2824,6 +2837,16 @@ spec:
                         type: string
                       match:
                         type: string
+                      statelessEIP:
+                        type: string
+                      snatRules:
+                        description: IPv4 egress SNAT shard rule names (instead of fixed nextHopIP).
+                        type: array
+                        minItems: 1
+                        uniqueItems: true
+                        items:
+                          type: string
+                          minLength: 1
                       nextHopIP:
                         type: string
                     type: object

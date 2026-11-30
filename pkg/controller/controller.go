@@ -866,6 +866,28 @@ func Run(ctx context.Context, config *Configuration) {
 		klog.Infof("BGP LB VIP mode active: Service/VIP informer caches are synced and service handlers will start")
 	}
 
+	mirrorEvents := cache.ResourceEventHandlerFuncs{AddFunc: controller.enqueueMirrorDependency, DeleteFunc: controller.enqueueMirrorDependency, UpdateFunc: func(oldObj, newObj any) {
+		controller.enqueueMirrorDependency(oldObj)
+		controller.enqueueMirrorDependency(newObj)
+	}}
+	for _, informer := range []cache.SharedIndexInformer{iptablesFipInformer.Informer(), iptablesDnatRuleInformer.Informer(), iptablesEipInformer.Informer(), iptablesSnatRuleInformer.Informer()} {
+		if _, err = informer.AddEventHandler(mirrorEvents); err != nil {
+			util.LogFatalAndExit(err, "failed to watch stateless mirror dependencies")
+		}
+	}
+	shardEvents := cache.ResourceEventHandlerFuncs{
+		AddFunc:    controller.enqueueSNATShardVpc,
+		DeleteFunc: controller.enqueueSNATShardVpc,
+		UpdateFunc: func(oldObj, newObj any) {
+			controller.enqueueSNATShardVpc(oldObj)
+			controller.enqueueSNATShardVpc(newObj)
+		},
+	}
+	for _, informer := range []cache.SharedIndexInformer{podInformer.Informer(), vpcNatGatewayInformer.Informer(), iptablesSnatRuleInformer.Informer(), iptablesEipInformer.Informer()} {
+		if _, err = informer.AddEventHandler(shardEvents); err != nil {
+			util.LogFatalAndExit(err, "failed to watch SNAT shard dependencies")
+		}
+	}
 	if _, err = podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    controller.enqueueAddPod,
 		DeleteFunc: controller.enqueueDeletePod,
@@ -1549,6 +1571,7 @@ func (c *Controller) startWorkers(ctx context.Context) {
 		// maintain l3 ha about the vpc external lrp binding to the gw chassis
 		c.OVNNbClient.MonitorBFD()
 	}
+	go wait.Until(c.resyncStatelessMirrors, 15*time.Second, ctx.Done())
 	// TODO: we should merge these two vpc nat config into one config and resync them together
 	go wait.Until(func() {
 		c.resyncVpcNatGwConfig()

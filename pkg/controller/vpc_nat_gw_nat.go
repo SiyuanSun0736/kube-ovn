@@ -1056,7 +1056,10 @@ func (c *Controller) handleAddIptablesSnatRule(key string) error {
 			return nil
 		}
 		if snat.Status.Ready {
-			return nil
+			// A sharded policy may request replay after a Pod replacement or upgrade.
+			if !c.snatShardNeedsReplay(snat, eip) {
+				return nil
+			}
 		}
 	}
 	klog.V(3).Infof("handle add iptables snat %s", key)
@@ -1092,11 +1095,12 @@ func (c *Controller) handleAddIptablesSnatRule(key string) error {
 		return err
 	}
 
-	if err = c.createSnatInPod(eip.Spec.NatGwDp, eip.Status.IP, v4Cidr); err != nil {
+	instance, err := c.createSnatInPod(key, eip.Spec.NatGwDp, eip.Status.IP, v4Cidr)
+	if err != nil {
 		klog.Errorf("failed to create snat, %v", err)
 		return err
 	}
-	if err = c.patchSnatStatus(key, eip.Status.IP, eip.Spec.V6ip, eip.Spec.NatGwDp, "", true); err != nil {
+	if err = c.patchSnatStatus(key, eip.Status.IP, eip.Spec.V6ip, eip.Spec.NatGwDp, "", true, instance); err != nil {
 		klog.Errorf("failed to update status for snat %s, %v", key, err)
 		return err
 	}
@@ -1174,12 +1178,12 @@ func (c *Controller) handleUpdateIptablesSnatRule(key string) error {
 		if released, releaseErr := c.releaseDeletedEipRef(
 			key, util.SnatUsingEip, cachedSnat.Spec.EIP, cachedSnat.Labels, cachedSnat.Annotations,
 			func() error { return c.finalDeleteSnatInPod(key, cachedSnat) },
-			func() error { return c.patchSnatStatus(key, "", "", "", "", false) },
+			func() error { return c.patchSnatStatus(key, "", "", "", "", false, "") },
 		); released || releaseErr != nil {
 			return releaseErr
 		}
 		if cachedSnat.Status.Ready {
-			if patchErr := c.patchSnatStatus(key, "", "", "", "", false); patchErr != nil {
+			if patchErr := c.patchSnatStatus(key, "", "", "", "", false, ""); patchErr != nil {
 				return fmt.Errorf("failed to mark snat %s not ready after its eip became unavailable: %w", key, patchErr)
 			}
 		}
@@ -1234,7 +1238,7 @@ func (c *Controller) handleUpdateIptablesSnatRule(key string) error {
 		// the resource will be left in a non-ready state, indicating a potential inconsistency.
 		if cachedSnat.Status.Ready {
 			klog.V(3).Infof("snat %s spec changed, marking as not ready before update", key)
-			if err = c.patchSnatStatus(key, oldV4ip, cachedSnat.Status.V6ip, cachedSnat.Status.NatGwDp, "", false); err != nil {
+			if err = c.patchSnatStatus(key, oldV4ip, cachedSnat.Status.V6ip, cachedSnat.Status.NatGwDp, "", false, ""); err != nil {
 				klog.Errorf("failed to mark snat %s as not ready, %v", key, err)
 				return err
 			}
@@ -1251,11 +1255,12 @@ func (c *Controller) handleUpdateIptablesSnatRule(key string) error {
 			return err
 		}
 		c.enqueueDeletingOldIptablesEip(cachedSnat.Annotations[util.VpcEipAnnotation], cachedSnat.Spec.EIP)
-		if err = c.createSnatInPod(eip.Spec.NatGwDp, newV4ip, newV4Cidr); err != nil {
+		instance, err := c.createSnatInPod(key, eip.Spec.NatGwDp, newV4ip, newV4Cidr)
+		if err != nil {
 			klog.Errorf("failed to create snat %s, %v", key, err)
 			return err
 		}
-		if err = c.patchSnatStatus(key, newV4ip, eip.Spec.V6ip, eip.Spec.NatGwDp, "", true); err != nil {
+		if err = c.patchSnatStatus(key, newV4ip, eip.Spec.V6ip, eip.Spec.NatGwDp, "", true, instance); err != nil {
 			klog.Errorf("failed to patch status for snat %s, %v", key, err)
 			return err
 		}
@@ -1300,11 +1305,12 @@ func (c *Controller) handleUpdateIptablesSnatRule(key string) error {
 			klog.V(3).Infof("snat %s: pod started before redo mark, rules intact, skip", key)
 			return nil
 		}
-		if err = c.createSnatInPod(cachedSnat.Status.NatGwDp, cachedSnat.Status.V4ip, cachedSnat.Status.InternalCIDR); err != nil {
+		instance, err := c.createSnatInPod(key, cachedSnat.Status.NatGwDp, cachedSnat.Status.V4ip, cachedSnat.Status.InternalCIDR)
+		if err != nil {
 			klog.Errorf("failed to create new snat, %v", err)
 			return err
 		}
-		if err = c.patchSnatStatus(key, "", "", "", "", true); err != nil {
+		if err = c.patchSnatStatus(key, "", "", "", "", true, instance); err != nil {
 			klog.Errorf("failed to patch status for snat %s, %v", key, err)
 			return err
 		}
@@ -1987,7 +1993,7 @@ func (c *Controller) patchSnatLabel(key string, eip *kubeovnv1.IptablesEIP) erro
 	return nil
 }
 
-func (c *Controller) patchSnatStatus(key, v4ip, v6ip, natGwDp, redo string, ready bool) error {
+func (c *Controller) patchSnatStatus(key, v4ip, v6ip, natGwDp, redo string, ready bool, instance string) error {
 	oriSnat, err := c.iptablesSnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -1998,6 +2004,10 @@ func (c *Controller) patchSnatStatus(key, v4ip, v6ip, natGwDp, redo string, read
 	}
 	snat := oriSnat.DeepCopy()
 	var changed bool
+	if snat.Status.AppliedInstance != instance {
+		snat.Status.AppliedInstance = instance
+		changed = true
+	}
 	if snat.Status.Ready != ready {
 		snat.Status.Ready = ready
 		changed = true
@@ -2006,7 +2016,7 @@ func (c *Controller) patchSnatStatus(key, v4ip, v6ip, natGwDp, redo string, read
 		snat.Status.Redo = redo
 		changed = true
 	}
-	if ready && v4ip != "" && snat.Status.V4ip != v4ip {
+	if ready && v4ip != "" && (snat.Status.V4ip != v4ip || snat.Status.NatGwDp != natGwDp || snat.Status.V6ip != v6ip) {
 		snat.Status.V4ip = v4ip
 		snat.Status.V6ip = v6ip
 		snat.Status.NatGwDp = natGwDp
@@ -2058,7 +2068,7 @@ func (c *Controller) redoSnat(key, redo string, eipReady bool) error {
 				return err
 			}
 		}
-		if err = c.patchSnatStatus(key, "", "", "", redo, false); err != nil {
+		if err = c.patchSnatStatus(key, "", "", "", redo, false, ""); err != nil {
 			err = fmt.Errorf("failed to patch snat %s, %w", key, err)
 			klog.Error(err)
 			return err
@@ -2437,11 +2447,11 @@ func (c *Controller) deleteDnatInPod(dp, protocol, v4ip, externalPort, internalI
 }
 
 // createSnatInPod 向指定的 VPC NAT 网关 Pod 下发创建 SNAT 规则指令。
-func (c *Controller) createSnatInPod(dp, v4ip, internalCIDR string) error {
+func (c *Controller) createSnatInPod(key, dp, v4ip, internalCIDR string) (string, error) {
 	gwPod, err := c.getNatGwPod(dp, c.natGwNamespaceByName(dp))
 	if err != nil {
 		klog.Errorf("failed to get nat gw pod, %v", err)
-		return err
+		return "", err
 	}
 	var rules []string
 	rule := fmt.Sprintf("%s,%s", v4ip, internalCIDR)
@@ -2458,9 +2468,17 @@ func (c *Controller) createSnatInPod(dp, v4ip, internalCIDR string) error {
 	rules = append(rules, rule)
 	if err = c.execNatGwRulesInPods([]*corev1.Pod{gwPod}, natGwSnatAdd, rules); err != nil {
 		klog.Errorf("failed to apply gateway %s EIP %s internalCIDR %s: %v", dp, v4ip, internalCIDR, err)
-		return err
+		return "", err
 	}
-	return nil
+	if !c.usesSNATShard(dp, key) {
+		return "", nil
+	}
+	// Ready on the EIP CR may still describe the previous container. Check the
+	// installed address and external default in the same Pod as the SNAT rule.
+	if err := c.execNatGwRulesInPods([]*corev1.Pod{gwPod}, "snat-shard-check", []string{v4ip}); err != nil {
+		return "", fmt.Errorf("check gateway %s pod %s/%s SNAT %s EIP %s: %w", dp, gwPod.Namespace, gwPod.Name, key, v4ip, err)
+	}
+	return util.NatGatewayInstance(gwPod), nil
 }
 
 // deleteSnatInPod 向指定的 VPC NAT 网关 Pod 下发删除 SNAT 规则指令。

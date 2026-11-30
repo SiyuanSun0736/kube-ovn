@@ -1198,6 +1198,29 @@ func TestValidateNatOutgoingPolicyRules(t *testing.T) {
 	}
 }
 
+func TestValidateSNATPolicyRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  kubeovnv1.PolicyRouteAction
+		nextHop string
+		rules   []string
+		valid   bool
+	}{
+		{"shards", kubeovnv1.PolicyRouteActionReroute, "", []string{"a", "b"}, true},
+		{"conflicting sources", kubeovnv1.PolicyRouteActionReroute, "10.0.0.1", []string{"a"}, false},
+		{"not a reroute", kubeovnv1.PolicyRouteActionDrop, "", []string{"a"}, false},
+		{"duplicate", kubeovnv1.PolicyRouteActionReroute, "", []string{"a", "a"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &kubeovnv1.PolicyRoute{Action: tc.action, NextHopIP: tc.nextHop, SNATRules: tc.rules}
+			err := ValidateVpc(&kubeovnv1.Vpc{Spec: kubeovnv1.VpcSpec{PolicyRoutes: []*kubeovnv1.PolicyRoute{r}}})
+			if (err == nil) != tc.valid {
+				t.Fatalf("ValidateVpc: got %v, valid=%v", err, tc.valid)
+			}
+		})
+	}
+}
+
 func TestValidateVpc(t *testing.T) {
 	tests := []struct {
 		name    string

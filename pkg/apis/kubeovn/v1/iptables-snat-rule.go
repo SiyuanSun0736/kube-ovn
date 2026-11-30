@@ -34,6 +34,8 @@ type IptablesSnatRuleSpec struct {
 }
 
 type IptablesSnatRuleStatus struct {
+	// AppliedInstance identifies the gateway container on which rule installation succeeded.
+	AppliedInstance string `json:"appliedInstance"`
 	// +optional
 	// +patchStrategy=merge
 	Ready        bool   `json:"ready" patchStrategy:"merge"`

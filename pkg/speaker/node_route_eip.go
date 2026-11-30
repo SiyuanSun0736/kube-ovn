@@ -39,8 +39,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -62,6 +65,16 @@ func (c *Controller) initNodeRouteEIPMode() {
 		)
 	}
 
+	wakeMirror := func(obj any) {
+		if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+			obj = t.Obj
+		}
+		gw, ok := obj.(*kubeovnv1.VpcNatGateway)
+		if ok && gw.Spec.StatelessMirrorEIP != "" {
+			c.eipQueue.Add(gw.Spec.StatelessMirrorEIP)
+		}
+	}
+	_, _ = c.kubeovnInformerFactory.Kubeovn().V1().VpcNatGateways().Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: wakeMirror, DeleteFunc: wakeMirror, UpdateFunc: func(oldObj, newObj any) { wakeMirror(oldObj); wakeMirror(newObj) }})
 	// Register EIP event handlers for node route mode
 	eipInformer := c.kubeovnInformerFactory.Kubeovn().V1().IptablesEIPs().Informer()
 	_, _ = eipInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -101,7 +114,7 @@ func (c *Controller) enqueueUpdateNodeRouteEIP(_, newObj any) {
 	}
 
 	// Skip EIPs that are being deleted
-	if eip.DeletionTimestamp != nil {
+	if eip.DeletionTimestamp != nil && eip.Spec.StatelessMirrorGateway == "" {
 		return
 	}
 
@@ -211,6 +224,9 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 	// Skip non-ready EIPs - they will be processed when they become ready
 	// Periodic reconcile (syncNodeRouteEIPs) will clean up any stale routes
 	if !eip.Status.Ready {
+		if eip.Spec.StatelessMirrorGateway != "" {
+			c.withdrawEIPRoutes(eip)
+		}
 		return nil
 	}
 
@@ -222,6 +238,12 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 		return nil
 	}
 
+	selected, mirrored := c.localMirrorEIP(eip)
+	if selected == nil {
+		c.withdrawEIPRoutes(eip)
+		return nil
+	}
+	eip = selected
 	// Check if the NAT gateway pod is running on the local node
 	if !c.hasNatGwPodOnLocalNode(eip) {
 		klog.V(3).Infof("NAT GW pod for iptables-eip %s not on local node %s, withdrawing routes",
@@ -249,10 +271,16 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 		}
 		if c.config.EnableTcBpfRedirect {
 			if eipRedirectTarget == nil || !validTCRedirectTarget(*eipRedirectTarget) {
+				if mirrored {
+					c.withdrawEIPRoutes(eip)
+				}
 				klog.V(3).Infof("deferring BGP route announcement for EIP %s until TC redirect target is ready", ip)
 				continue
 			}
 			if err := c.tcManager.AddEIP(net.ParseIP(ip), *eipRedirectTarget); err != nil {
+				if mirrored {
+					c.withdrawEIPRoutes(eip)
+				}
 				klog.Errorf("failed to add EIP %s to TC BPF map: %v", ip, err)
 				errs = append(errs, err)
 				continue
@@ -275,6 +303,42 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// Use the original EIP for announcement and an informer-safe copy to look up the
+// mirror veth. An ack for a previous container/Pod or another EIP is never reused.
+func (c *Controller) localMirrorEIP(e *kubeovnv1.IptablesEIP) (*kubeovnv1.IptablesEIP, bool) {
+	name := e.Spec.StatelessMirrorGateway
+	if name == "" {
+		return e, false
+	}
+	// Never use the legacy kernel fallback for an explicitly mirrored public prefix.
+	if name == e.Spec.NatGwDp || !c.config.EnableTcBpfRedirect || e.DeletionTimestamp != nil || e.UID == "" || e.Status.IP != e.Spec.V4ip || e.Spec.V6ip != "" {
+		return nil, false
+	}
+	gw, err := c.natgatewayLister.Get(name)
+	if err != nil || gw.DeletionTimestamp != nil || gw.Spec.StatelessMirrorEIP != e.Name || gw.Spec.DataplaneMode != util.NatDataplaneModeStatelessNft {
+		return nil, false
+	}
+	for _, member := range []string{e.Spec.NatGwDp, name} {
+		p, err := c.gwPodsLister.Pods(c.config.VpcNatGwNamespace).Get(util.GenNatGwPodName(member))
+		if err != nil || p.Spec.NodeName != c.config.NodeName || !isPodRunning(p) || !slices.ContainsFunc(p.Status.Conditions, func(cond corev1.PodCondition) bool {
+			return cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue
+		}) {
+			continue
+		}
+		ack := gw.Status.PrimaryBinding
+		if member == name {
+			ack = gw.Status.MirrorBinding
+		}
+		token := util.NatGatewayInstance(p)
+		if token != "" && strings.HasPrefix(ack, string(e.UID)+" "+e.Spec.V4ip+" "+token+" ") {
+			selected := e.DeepCopy()
+			selected.Spec.NatGwDp = member
+			return selected, true
+		}
+	}
+	return nil, false
 }
 
 // hasNatGwPodOnLocalNode checks if the NAT gateway pod for this EIP is running on the local node.
@@ -365,6 +429,7 @@ func (c *Controller) resolveEipRedirectTarget(eip *kubeovnv1.IptablesEIP) (*TCRe
 func (c *Controller) syncNodeRouteEIPs() error {
 	expectedPrefixes := make(prefixMap)
 	expectedEipTargets := make(map[string]TCRedirectTarget)
+	var mirrorPrefixes []string
 	var retainedEIPs []string
 	var redirectErrors []error
 
@@ -386,6 +451,10 @@ func (c *Controller) syncNodeRouteEIPs() error {
 			continue
 		}
 
+		eip, mirror := c.localMirrorEIP(eip)
+		if eip == nil {
+			continue
+		}
 		// Only announce EIPs for local NAT gateway pods
 		if !c.hasNatGwPodOnLocalNode(eip) {
 			continue
@@ -410,7 +479,13 @@ func (c *Controller) syncNodeRouteEIPs() error {
 
 		for _, ip := range []string{eip.Spec.V4ip, eip.Spec.V6ip} {
 			if ip != "" {
-				addExpectedPrefix(ip, expectedPrefixes)
+				if mirror {
+					if eipRedirectTarget != nil {
+						mirrorPrefixes = append(mirrorPrefixes, ip)
+					}
+				} else {
+					addExpectedPrefix(ip, expectedPrefixes)
+				}
 				if eipRedirectTarget != nil {
 					expectedEipTargets[ip] = *eipRedirectTarget
 				} else if retainStale {
@@ -429,6 +504,10 @@ func (c *Controller) syncNodeRouteEIPs() error {
 			// TC eBPF 挂载或同步失败时不应撤销 BGP 路由；降级回退到宿主机内核协议栈以优先保障服务连续性
 			klog.Errorf("failed to sync EIP redirection targets, falling back to kernel datapath: %v", err)
 			redirectErrors = append(redirectErrors, err)
+		} else {
+			for _, ip := range mirrorPrefixes {
+				addExpectedPrefix(ip, expectedPrefixes)
+			}
 		}
 	}
 

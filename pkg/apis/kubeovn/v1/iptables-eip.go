@@ -36,6 +36,8 @@ type IptablesEIPSpec struct {
 	MacAddress string `json:"macAddress"`
 	// NAT gateway datapath where the EIP is assigned.
 	NatGwDp string `json:"natGwDp"`
+	// Optional second gateway for this EIP's stateless IPv4 public mapping.
+	StatelessMirrorGateway string `json:"statelessMirrorGateway,omitempty"`
 	// QoS policy name to apply to the EIP
 	QoSPolicy string `json:"qosPolicy"`
 	// External subnet name. This field is immutable after creation.

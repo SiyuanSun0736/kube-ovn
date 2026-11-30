@@ -99,6 +99,11 @@ type PolicyRoute struct {
 	// NextHopIP is an optional parameter. It needs to be provided only when 'action' is 'reroute'.
 	// +optional
 	NextHopIP string `json:"nextHopIP,omitempty"`
+	// StatelessEIP resolves return-path next hops from an opted-in stateless public mapping.
+	StatelessEIP string `json:"statelessEIP,omitempty"`
+	// SNATRules selects IPv4 egress next hops by their programmed IptablesSnatRules.
+	// Each gateway owns its own EIP and conntrack state. Exclusive with nextHopIP.
+	SNATRules []string `json:"snatRules,omitempty"`
 }
 
 type BFDPortStatus struct {
