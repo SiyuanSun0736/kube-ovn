@@ -3,14 +3,14 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
-	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/logging"
-	multustypes "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	"github.com/kubeovn/kube-ovn/pkg/netconf"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -79,16 +79,39 @@ func (c *Controller) StartNetAttachInformerFactory(ctx context.Context) {
 	}()
 }
 
-func loadNetConf(bytes []byte) (*multustypes.DelegateNetConf, error) {
-	delegateConf := &multustypes.DelegateNetConf{}
-	if err := json.Unmarshal(bytes, &delegateConf.Conf); err != nil {
-		return nil, logging.Errorf("LoadDelegateNetConf: error unmarshalling delegate config: %v", err)
+// ovnAttachmentConfig returns the kube-ovn plugin of a NAD (single plugin or conflist).
+func ovnAttachmentConfig(data []byte) (*netconf.NetConf, error) {
+	var config struct {
+		Type    string            `json:"type"`
+		Plugins []json.RawMessage `json:"plugins"`
 	}
-
-	if delegateConf.Conf.Type == "" {
-		if err := multustypes.LoadDelegateNetConfList(bytes, delegateConf); err != nil {
-			return nil, logging.Errorf("LoadDelegateNetConf: failed with: %v", err)
+	if err := json.Unmarshal(data, &config); err != nil {
+		return nil, err
+	}
+	plugins := config.Plugins
+	if config.Type != "" {
+		plugins = []json.RawMessage{data}
+	}
+	if len(plugins) == 0 {
+		return nil, errors.New("NAD config requires a plugin type or a non-empty plugins list")
+	}
+	for _, raw := range plugins {
+		var plugin struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(raw, &plugin); err != nil {
+			return nil, err
+		}
+		if plugin.Type == "" {
+			return nil, errors.New("missing NAD plugin type")
+		}
+		if plugin.Type == util.CniTypeName {
+			var conf netconf.NetConf
+			if err := json.Unmarshal(raw, &conf); err != nil {
+				return nil, err
+			}
+			return &conf, nil
 		}
 	}
-	return delegateConf, nil
+	return nil, nil
 }

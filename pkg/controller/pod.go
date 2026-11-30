@@ -767,14 +767,22 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 			return nil, err
 		}
 		ipStr := util.GetStringIP(v4IP, v6IP)
-		patch[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] = ipStr
+
 		if mac == "" {
 			patch[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)] = nil
 		} else {
 			patch[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)] = mac
 		}
-		patch[fmt.Sprintf(util.CidrAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.CIDRBlock
-		patch[fmt.Sprintf(util.GatewayAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.Gateway
+		if !podNet.DisableIPAM {
+			patch[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] = ipStr
+			patch[fmt.Sprintf(util.CidrAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.CIDRBlock
+			patch[fmt.Sprintf(util.GatewayAnnotationTemplate, podNet.ProviderName)] = subnet.Spec.Gateway
+			if err := util.ValidateNetworkBroadcast(subnet.Spec.CIDRBlock, ipStr); err != nil {
+				klog.Errorf("validate pod %s/%s provider %s failed: %v", namespace, name, podNet.ProviderName, err)
+				c.recorder.Eventf(pod, v1.EventTypeWarning, "ValidatePodNetworkFailed", err.Error())
+				return nil, err
+			}
+		}
 		if isOvnSubnet(subnet) {
 			patch[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)] = subnet.Name
 			if pod.Annotations[fmt.Sprintf(util.PodNicAnnotationTemplate, podNet.ProviderName)] == "" {
@@ -812,11 +820,6 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 		patch[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] = "true"
 		if vmKey != "" {
 			patch[fmt.Sprintf(util.VMAnnotationTemplate, podNet.ProviderName)] = vmName
-		}
-		if err := util.ValidateNetworkBroadcast(podNet.Subnet.Spec.CIDRBlock, ipStr); err != nil {
-			klog.Errorf("validate pod %s/%s failed: %v", namespace, name, err)
-			c.recorder.Eventf(pod, v1.EventTypeWarning, "ValidatePodNetworkFailed", err.Error())
-			return nil, err
 		}
 
 		if podNet.Type != providerTypeIPAM {
@@ -869,7 +872,7 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 
 			securityGroupAnnotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
 			if err := c.OVNNbClient.CreateLogicalSwitchPort(subnet.Name, portName, ipStr, mac, podName, pod.Namespace,
-				portSecurity, securityGroupAnnotation, vips, podNet.Subnet.Spec.EnableDHCP, dhcpOptions, subnet.Spec.Vpc); err != nil {
+				portSecurity, securityGroupAnnotation, vips, !podNet.DisableIPAM && podNet.Subnet.Spec.EnableDHCP, dhcpOptions, subnet.Spec.Vpc); err != nil {
 				c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", err.Error())
 				klog.Errorf("%v", err)
 				return nil, err
@@ -897,6 +900,9 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 			if vips != "" {
 				c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
 			}
+		}
+		if podNet.DisableIPAM {
+			continue
 		}
 		// CreatePort may fail, so put ip CR creation after CreatePort
 		ipCRName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
@@ -1006,19 +1012,6 @@ func (c *Controller) reconcileRouteSubnets(pod *v1.Pod, needRoutePodNets []*kube
 
 		podIP = pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)]
 		subnet = podNet.Subnet
-		if podIP == "" && pod.Annotations[util.VpcNatGatewayAnnotation] != "" {
-			mac := pod.Annotations[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)]
-			if mac == "" {
-				err := fmt.Errorf("missing mac address annotation for no-ipam nat gw pod %s/%s provider %s", pod.Namespace, podName, podNet.ProviderName)
-				klog.Error(err)
-				return err
-			}
-			portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
-			if err := c.OVNNbClient.CreateLogicalSwitchPort(subnet.Name, portName, "", mac, podName, pod.Namespace, false, "", "", false, nil, subnet.Spec.Vpc); err != nil {
-				klog.Errorf("failed to create no-ipam logical switch port %s on subnet %s for nat gw pod %s/%s: %v", portName, subnet.Name, pod.Namespace, podName, err)
-				return err
-			}
-		}
 
 		// Check if pod uses nodeSwitch subnet
 		if subnet.Name == c.config.NodeSwitch {
@@ -1884,6 +1877,9 @@ func (c *Controller) podNeedSync(pod *v1.Pod) (bool, error) {
 		if pod.Annotations[fmt.Sprintf(util.RoutedAnnotationTemplate, n.ProviderName)] != "true" {
 			return true, nil
 		}
+		if n.DisableIPAM {
+			continue
+		}
 		ipName := ovs.PodNameToPortName(podName, pod.Namespace, n.ProviderName)
 		if _, err = c.ipsLister.Get(ipName); err != nil {
 			if !k8serrors.IsNotFound(err) {
@@ -2037,6 +2033,7 @@ const (
 )
 
 type kubeovnNet struct {
+	DisableIPAM        bool
 	Type               providerType
 	ProviderName       string
 	Subnet             *kubeovnv1.Subnet
@@ -2130,7 +2127,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 			continue
 		}
 
-		netCfg, err := loadNetConf([]byte(network.Spec.Config))
+		netCfg, err := ovnAttachmentConfig([]byte(network.Spec.Config))
 		if err != nil {
 			klog.Errorf("failed to load config of net-attach-def %s, %v", attach.Name, err)
 			return nil, err
@@ -2138,7 +2135,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 
 		// allocate kubeovn network
 		var providerName string
-		if util.IsOvnNetwork(netCfg) {
+		if netCfg != nil {
 			allowLiveMigration := false
 			isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach)
 
@@ -2194,6 +2191,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				Subnet:             subnet,
 				IsDefault:          isDefault,
 				AllowLiveMigration: allowLiveMigration,
+				DisableIPAM:        netCfg.DisableIPAM,
 				MacRequest:         attach.MacRequest,
 				IPRequest:          strings.Join(attach.IPRequest, ","),
 			}
@@ -2248,6 +2246,22 @@ func (c *Controller) validatePodIP(podName, subnetName, ipv4, ipv6 string) (bool
 }
 
 func (c *Controller) acquireAddress(pod *v1.Pod, podNet *kubeovnNet) (string, string, string, *kubeovnv1.Subnet, error) {
+	if podNet.DisableIPAM {
+		if podNet.IPRequest != "" || pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] != "" {
+			return "", "", "", nil, fmt.Errorf("pod %s/%s requests an IP on provider %s with disableIPAM", pod.Namespace, pod.Name, podNet.ProviderName)
+		}
+		mac := pod.Annotations[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)]
+		if mac == "" {
+			mac = podNet.MacRequest
+		}
+		if mac == "" {
+			mac = util.GenerateMac()
+		} else if _, err := net.ParseMAC(mac); err != nil {
+			return "", "", "", nil, fmt.Errorf("invalid MAC %q on pod %s/%s provider %s: %w", mac, pod.Namespace, pod.Name, podNet.ProviderName, err)
+		}
+		return "", "", mac, podNet.Subnet, nil
+	}
+
 	podName := c.getNameByPod(pod)
 	key := fmt.Sprintf("%s/%s", pod.Namespace, podName)
 	portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)

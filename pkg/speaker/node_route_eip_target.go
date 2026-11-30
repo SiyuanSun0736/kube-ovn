@@ -83,7 +83,7 @@ func natGwTCRedirectTarget(pod *corev1.Pod, subnet *kubeovnv1.Subnet, defaultPar
 		// 2. 未命中 alias 时回退至通过 Pod 外部 IP 的宿主机路由反查宿主机端 veth 设备。
 		var alias string
 		var aliasErr error
-		if lookupByAlias != nil {
+		if lookupByAlias != nil && pod.UID != "" {
 			ifName := "net1"
 			macStr := pod.Annotations[fmt.Sprintf(util.MacAddressAnnotationTemplate, subnet.Spec.Provider)]
 			if statusErr == nil {
@@ -105,7 +105,7 @@ func natGwTCRedirectTarget(pod *corev1.Pod, subnet *kubeovnv1.Subnet, defaultPar
 				if err != nil {
 					return TCRedirectTarget{}, fmt.Errorf("invalid MAC for network %s: %w", expectedNetName, err)
 				}
-				alias = util.GenNatGwHostVethAlias(pod.Namespace, pod.Name, string(pod.UID), ifName)
+				alias = util.GenNatGwHostVethAlias(string(pod.UID), ifName)
 				var hostLink netlink.Link
 				hostLink, aliasErr = lookupByAlias(alias)
 				if aliasErr == nil && hostLink != nil {

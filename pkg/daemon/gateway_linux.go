@@ -1422,7 +1422,7 @@ func (c *Controller) setOvnSubnetGatewayMetric() {
 }
 
 func (c *Controller) addEgressConfig(subnet *kubeovnv1.Subnet, ip string) error {
-	if (subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway) ||
+	if ip == "" || (subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway) ||
 		subnet.Spec.GatewayType != kubeovnv1.GWDistributedType ||
 		subnet.Spec.Vpc != c.config.ClusterRouter {
 		return nil

@@ -314,7 +314,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 			},
 		}
 		lookupByAlias := func(alias string) (netlink.Link, error) {
-			if alias == "kube-system/vpc-nat-gw-ovn-0/pod-uid-123/net1" {
+			if alias == "pod-uid-123/net1" {
 				return &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 88, Name: "abcdef12_net1_h"}}, nil
 			}
 			return nil, errors.New("not found")
@@ -343,7 +343,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 			},
 		}
 		lookupByAlias := func(alias string) (netlink.Link, error) {
-			if alias == "kube-system/vpc-nat-gw-ovn-noipam-0/pod-uid-noipam/net1" {
+			if alias == "pod-uid-noipam/net1" {
 				return &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 99, Name: "f6fca7b7_net1_h"}}, nil
 			}
 			return nil, errors.New("not found")
@@ -371,7 +371,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 			},
 		}
 		lookupByAlias := func(alias string) (netlink.Link, error) {
-			if alias == "kube-system/vpc-nat-gw-ovn-no-annot-0/pod-uid-no-annot/net1" {
+			if alias == "pod-uid-no-annot/net1" {
 				return &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 101, Name: "f6fca7b7_net1_h"}}, nil
 			}
 			return nil, errors.New("not found")
@@ -391,6 +391,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "vpc-nat-gw-ovn-alias-err-0",
+				UID:       "pod-uid-error",
 				Namespace: "kube-system",
 				Annotations: map[string]string{
 					nadv1.NetworkStatusAnnot:                                    `[{"name":"kube-system/public-ovn-2002","interface":"net1"}]`,
@@ -398,12 +399,15 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 				},
 			},
 		}
-		lookupByAlias := func(_ string) (netlink.Link, error) {
+		var aliases []string
+		lookupByAlias := func(alias string) (netlink.Link, error) {
+			aliases = append(aliases, alias)
 			return nil, errors.New("link alias not found")
 		}
 		_, err := natGwTCRedirectTarget(pod, subnet, "macbond0.2000", nil, lookupByAlias)
 		require.ErrorContains(t, err, "failed to locate host veth by alias")
 		require.ErrorContains(t, err, "link alias not found")
+		require.Equal(t, []string{"pod-uid-error/net1"}, aliases)
 	})
 }
 

@@ -10,6 +10,7 @@ import (
 
 type NetConf struct {
 	types.NetConf
+	DisableIPAM  bool            `json:"disableIPAM,omitempty"`
 	ServerSocket string          `json:"server_socket,omitempty"`
 	Provider     string          `json:"provider,omitempty"`
 	Routes       []request.Route `json:"routes,omitempty"`

@@ -179,7 +179,7 @@ func (csh cniServerHandler) configureNic(podName, podNamespace, podUID, provider
 		return nil, fmt.Errorf("failed to parse mac %s %w", macAddr, err)
 	}
 	if !yusur.IsYusurSmartNic(deviceID) {
-		alias := util.GenNatGwHostVethAlias(podNamespace, podName, podUID, ifName)
+		alias := util.GenNatGwHostVethAlias(podUID, ifName)
 		if err = configureHostNic(hostNicName, alias); err != nil {
 			klog.Error(err)
 			return nil, err
