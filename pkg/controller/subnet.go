@@ -3126,14 +3126,14 @@ func (c *Controller) findSubnetByNetworkAttachmentDefinition(ns, name string, su
 		klog.Errorf("failed to get net-attach-def %s/%s: %v", ns, name, err)
 		return nil, err
 	}
-	netCfg, err := ovnAttachmentConfig([]byte(nad.Spec.Config))
+	netCfg, err := loadNetConf([]byte(nad.Spec.Config))
 	if err != nil {
 		klog.Errorf("failed to parse config of net-attach-def %s/%s: %v", ns, name, err)
 		return nil, err
 	}
 
 	var provider string
-	if netCfg != nil {
+	if netCfg.Conf.Type == util.CniTypeName {
 		provider = fmt.Sprintf("%s.%s.%s", name, ns, util.OvnProvider)
 	} else {
 		provider = fmt.Sprintf("%s.%s", name, ns)

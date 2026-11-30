@@ -2127,7 +2127,8 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 			continue
 		}
 
-		netCfg, err := ovnAttachmentConfig([]byte(network.Spec.Config))
+		data := []byte(network.Spec.Config)
+		netCfg, err := loadNetConf(data)
 		if err != nil {
 			klog.Errorf("failed to load config of net-attach-def %s, %v", attach.Name, err)
 			return nil, err
@@ -2135,7 +2136,12 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 
 		// allocate kubeovn network
 		var providerName string
-		if netCfg != nil {
+		if util.IsOvnNetwork(netCfg) {
+			disableIPAM, err := attachmentIPAMDisabled(data, netCfg)
+			if err != nil {
+				klog.Errorf("invalid disableIPAM in net-attach-def %s/%s for pod %s/%s: %v", attach.Namespace, attach.Name, pod.Namespace, pod.Name, err)
+				return nil, err
+			}
 			allowLiveMigration := false
 			isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach)
 
@@ -2191,7 +2197,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				Subnet:             subnet,
 				IsDefault:          isDefault,
 				AllowLiveMigration: allowLiveMigration,
-				DisableIPAM:        netCfg.DisableIPAM,
+				DisableIPAM:        disableIPAM,
 				MacRequest:         attach.MacRequest,
 				IPRequest:          strings.Join(attach.IPRequest, ","),
 			}

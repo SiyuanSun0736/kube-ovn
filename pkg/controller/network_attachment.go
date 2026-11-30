@@ -7,10 +7,11 @@ import (
 	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
+	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/logging"
+	multustypes "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
-	"github.com/kubeovn/kube-ovn/pkg/netconf"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -79,39 +80,52 @@ func (c *Controller) StartNetAttachInformerFactory(ctx context.Context) {
 	}()
 }
 
-// ovnAttachmentConfig returns the kube-ovn plugin of a NAD (single plugin or conflist).
-func ovnAttachmentConfig(data []byte) (*netconf.NetConf, error) {
-	var config struct {
-		Type    string            `json:"type"`
-		Plugins []json.RawMessage `json:"plugins"`
+func loadNetConf(bytes []byte) (*multustypes.DelegateNetConf, error) {
+	delegateConf := &multustypes.DelegateNetConf{}
+	if err := json.Unmarshal(bytes, &delegateConf.Conf); err != nil {
+		return nil, logging.Errorf("LoadDelegateNetConf: error unmarshalling delegate config: %v", err)
 	}
-	if err := json.Unmarshal(data, &config); err != nil {
-		return nil, err
-	}
-	plugins := config.Plugins
-	if config.Type != "" {
-		plugins = []json.RawMessage{data}
-	}
-	if len(plugins) == 0 {
-		return nil, errors.New("NAD config requires a plugin type or a non-empty plugins list")
-	}
-	for _, raw := range plugins {
-		var plugin struct {
-			Type string `json:"type"`
+
+	if delegateConf.Conf.Type == "" {
+		// The Multus list loader indexes Plugins[0] without checking for an empty list.
+		if err := json.Unmarshal(bytes, &delegateConf.ConfList); err != nil {
+			return nil, logging.Errorf("LoadDelegateNetConf: failed with: %v", err)
 		}
-		if err := json.Unmarshal(raw, &plugin); err != nil {
-			return nil, err
+		if len(delegateConf.ConfList.Plugins) == 0 {
+			return nil, errors.New("NAD config requires a plugin type or a non-empty plugins list")
 		}
-		if plugin.Type == "" {
-			return nil, errors.New("missing NAD plugin type")
-		}
-		if plugin.Type == util.CniTypeName {
-			var conf netconf.NetConf
-			if err := json.Unmarshal(raw, &conf); err != nil {
-				return nil, err
+		for _, plugin := range delegateConf.ConfList.Plugins {
+			if plugin == nil || plugin.Type == "" {
+				return nil, errors.New("missing NAD plugin type")
 			}
-			return &conf, nil
+		}
+		delegateConf.ConfListPlugin = true
+		delegateConf.Name = delegateConf.ConfList.Name
+	}
+	return delegateConf, nil
+}
+
+// attachmentIPAMDisabled reads the kube-ovn-specific field from the plugin selected by IsOvnNetwork.
+func attachmentIPAMDisabled(data []byte, conf *multustypes.DelegateNetConf) (bool, error) {
+	if conf.ConfListPlugin {
+		var list struct {
+			Plugins []json.RawMessage `json:"plugins"`
+		}
+		if err := json.Unmarshal(data, &list); err != nil {
+			return false, err
+		}
+		for i, plugin := range conf.ConfList.Plugins {
+			if plugin.Type == util.CniTypeName {
+				data = list.Plugins[i]
+				break
+			}
 		}
 	}
-	return nil, nil
+	var options struct {
+		DisableIPAM bool `json:"disableIPAM"`
+	}
+	if err := json.Unmarshal(data, &options); err != nil {
+		return false, err
+	}
+	return options.DisableIPAM, nil
 }

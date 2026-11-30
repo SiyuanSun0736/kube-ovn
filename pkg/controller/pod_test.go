@@ -2102,15 +2102,35 @@ func TestOVNAttachmentIPAMMode(t *testing.T) {
 	}{
 		{`{"type":"kube-ovn"}`, false},
 		{`{"type":"kube-ovn","disableIPAM":true}`, true},
-		{`{"plugins":[{"type":"other","disableIPAM":true},{"type":"kube-ovn","disableIPAM":false}]}`, false},
+		{`{"plugins":[{"type":"other","disableIPAM":"unrelated"},{"type":"kube-ovn","disableIPAM":false}]}`, false},
+		{`{"plugins":[{"type":"other"},{"type":"kube-ovn","disableIPAM":true}]}`, true},
 	} {
-		plugin, err := ovnAttachmentConfig([]byte(tc.config))
+		conf, err := loadNetConf([]byte(tc.config))
 		require.NoError(t, err)
-		require.Equal(t, tc.disabled, plugin.DisableIPAM)
+		require.True(t, util.IsOvnNetwork(conf))
+		disabled, err := attachmentIPAMDisabled([]byte(tc.config), conf)
+		require.NoError(t, err)
+		require.Equal(t, tc.disabled, disabled)
 	}
-	plugin, err := ovnAttachmentConfig([]byte(`{"type":"macvlan","ipam":{"type":"kube-ovn"}}`))
+	conf, err := loadNetConf([]byte(`{"type":"macvlan","ipam":{"type":"kube-ovn"}}`))
 	require.NoError(t, err)
-	require.Nil(t, plugin)
-	_, err = ovnAttachmentConfig([]byte(`{"type":"kube-ovn","disableIPAM":"true"}`))
+	require.False(t, util.IsOvnNetwork(conf))
+	data := []byte(`{"type":"kube-ovn","disableIPAM":"true"}`)
+	conf, err = loadNetConf(data)
+	require.NoError(t, err)
+	_, err = attachmentIPAMDisabled(data, conf)
 	require.Error(t, err)
+}
+
+func TestSubnetLookupKeepsConflistProvider(t *testing.T) {
+	nad := &nadv1.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "wan", Namespace: "default"}, Spec: nadv1.NetworkAttachmentDefinitionSpec{Config: `{"plugins":[{"type":"kube-ovn"},{"type":"portmap"}]}`}}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad}})
+	require.NoError(t, err)
+	subnets := []*kubeovnv1.Subnet{
+		{Spec: kubeovnv1.SubnetSpec{Provider: "wan.default.ovn"}},
+		{Spec: kubeovnv1.SubnetSpec{Provider: "wan.default"}},
+	}
+	subnet, err := fc.fakeController.findSubnetByNetworkAttachmentDefinition(nad.Namespace, nad.Name, subnets)
+	require.NoError(t, err)
+	require.Equal(t, "wan.default", subnet.Spec.Provider)
 }
