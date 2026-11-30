@@ -1513,6 +1513,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	if net1V6Gateway != "" {
 		routes = append(routes, request.Route{Destination: "::/0", Gateway: net1V6Gateway})
 	}
+	// TODO:// check NAD if has ipam to disable ipam
 	if !gw.Spec.NoDefaultEIP {
 		if err = setPodRoutesAnnotation(templateAnnotations, net1Subnet.Spec.Provider, routes); err != nil {
 			klog.Error(err)
