@@ -2072,7 +2072,7 @@ func TestDisableIPAMAttachment(t *testing.T) {
 	const provider = "wan.default.ovn"
 	const mac = "02:00:00:aa:bb:cc"
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ordinary", Namespace: "default", Annotations: map[string]string{nadv1.NetworkAttachmentAnnot: `[{"name":"wan","mac":"` + mac + `"}]`}}}
-	subnet := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "external"}, Spec: kubeovnv1.SubnetSpec{Provider: provider, Vlan: "vlan-a", CIDRBlock: "192.0.2.0/24", EnableDHCP: true}}
+	subnet := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "external"}, Spec: kubeovnv1.SubnetSpec{Provider: provider, Vlan: "vlan-a", CIDRBlock: "192.0.2.0/24", Gateway: "192.0.2.1", EnableDHCP: true}}
 	vlan := &kubeovnv1.Vlan{ObjectMeta: metav1.ObjectMeta{Name: "vlan-a"}, Spec: kubeovnv1.VlanSpec{Provider: "pn-test"}}
 	nad := &nadv1.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "wan", Namespace: "default"}, Spec: nadv1.NetworkAttachmentDefinitionSpec{Config: `{"plugins":[{"type":"kube-ovn","disableIPAM":true},{"type":"portmap"}]}`}}
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad}, Pods: []*corev1.Pod{pod}, Subnets: []*kubeovnv1.Subnet{subnet}, Vlans: []*kubeovnv1.Vlan{vlan}})
@@ -2089,6 +2089,8 @@ func TestDisableIPAMAttachment(t *testing.T) {
 	require.Equal(t, "true", allocated.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)])
 	require.Equal(t, mac, allocated.Annotations[fmt.Sprintf(util.MacAddressAnnotationTemplate, provider)])
 	require.Equal(t, "pn-test", allocated.Annotations[fmt.Sprintf(util.ProviderNetworkTemplate, provider)])
+	require.Equal(t, subnet.Spec.CIDRBlock, allocated.Annotations[fmt.Sprintf(util.CidrAnnotationTemplate, provider)])
+	require.Equal(t, subnet.Spec.Gateway, allocated.Annotations[fmt.Sprintf(util.GatewayAnnotationTemplate, provider)])
 	require.NotContains(t, allocated.Annotations, fmt.Sprintf(util.IPAddressAnnotationTemplate, provider))
 	ips, err := c.config.KubeOvnClient.KubeovnV1().IPs().List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
