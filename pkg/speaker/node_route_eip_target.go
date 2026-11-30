@@ -109,7 +109,8 @@ func natGwTCRedirectTarget(pod *corev1.Pod, subnet *kubeovnv1.Subnet, defaultPar
 				var hostLink netlink.Link
 				hostLink, aliasErr = lookupByAlias(alias)
 				if aliasErr == nil && hostLink != nil {
-					gwRedirectTarget := TCRedirectTarget{TargetIfindex: hostLink.Attrs().Index, ParentIfindex: 0, TargetMAC: gwNet1Mac}
+					_, isVeth := hostLink.(*netlink.Veth)
+					gwRedirectTarget := TCRedirectTarget{TargetIfindex: hostLink.Attrs().Index, TargetMAC: gwNet1Mac, IsVeth: isVeth}
 					if !validTCRedirectTarget(gwRedirectTarget) {
 						return TCRedirectTarget{}, fmt.Errorf("invalid target for Pod %s/%s", pod.Namespace, pod.Name)
 					}
@@ -153,8 +154,12 @@ func natGwTCRedirectTarget(pod *corev1.Pod, subnet *kubeovnv1.Subnet, defaultPar
 					return TCRedirectTarget{}, fmt.Errorf("route for pod IP %s points to ingress interface %s (%d), not a local pod veth", podIP, defaultParent, plink.Attrs().Index)
 				}
 			}
-			// veth 设备无父设备（ParentIfindex 为 0）
-			gwRedirectTarget := TCRedirectTarget{TargetIfindex: gwHostIfindex, ParentIfindex: 0, TargetMAC: gwNet1Mac}
+			hostLink, err := netlink.LinkByIndex(gwHostIfindex)
+			if err != nil {
+				return TCRedirectTarget{}, fmt.Errorf("resolve host interface %d for pod %s/%s IP %s: %w", gwHostIfindex, pod.Namespace, pod.Name, podIP, err)
+			}
+			_, isVeth := hostLink.(*netlink.Veth)
+			gwRedirectTarget := TCRedirectTarget{TargetIfindex: gwHostIfindex, TargetMAC: gwNet1Mac, IsVeth: isVeth}
 			if !validTCRedirectTarget(gwRedirectTarget) {
 				return TCRedirectTarget{}, fmt.Errorf("invalid target for Pod %s/%s", pod.Namespace, pod.Name)
 			}

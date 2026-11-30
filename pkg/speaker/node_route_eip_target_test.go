@@ -254,6 +254,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 		// 1. 成功解析直通网卡索引与 MAC
 		target, err := natGwTCRedirectTarget(pod, subnet, "", lookup, nil)
 		require.NoError(t, err)
+		require.False(t, target.IsVeth)
 		require.Equal(t, 12, target.TargetIfindex)
 		require.Equal(t, net.HardwareAddr{2, 0, 0, 0, 0, 2}, target.TargetMAC)
 
@@ -322,6 +323,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 		target, err := natGwTCRedirectTarget(pod, subnet, "bond0", nil, lookupByAlias)
 		require.NoError(t, err)
 		require.Equal(t, 88, target.TargetIfindex)
+		require.True(t, target.IsVeth)
 		require.Equal(t, 0, target.ParentIfindex)
 		require.Equal(t, "02:00:00:00:00:99", target.TargetMAC.String())
 	})
@@ -351,6 +353,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 		target, err := natGwTCRedirectTarget(pod, subnet, "macbond0.2000", nil, lookupByAlias)
 		require.NoError(t, err)
 		require.Equal(t, 99, target.TargetIfindex)
+		require.True(t, target.IsVeth)
 		require.Equal(t, 0, target.ParentIfindex)
 		require.Equal(t, "ae:06:1c:85:06:ec", target.TargetMAC.String())
 	})
@@ -379,6 +382,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 		target, err := natGwTCRedirectTarget(pod, subnet, "macbond0.2000", nil, lookupByAlias)
 		require.NoError(t, err)
 		require.Equal(t, 101, target.TargetIfindex)
+		require.True(t, target.IsVeth)
 		require.Equal(t, 0, target.ParentIfindex)
 		require.Equal(t, "ae:06:1c:85:06:ec", target.TargetMAC.String())
 	})

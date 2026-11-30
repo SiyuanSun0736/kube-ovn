@@ -38,7 +38,8 @@
 struct eip_target {
     __u32 ifindex;          // 本地网关 Pod 对应的宿主机接口设备索引（macvlan 或 veth）
     __u8  target_mac[6];    // 目标网卡硬件 MAC 地址（若非 0 则执行二层 MAC 重写）
-    __u8  pad[2];           // 2 字节填充，对齐到 4 字节
+    __u8  is_veth;          // 宿主侧目标为 veth-pair 时剥除 VLAN 标签
+    __u8  pad;
     __u32 parent_ifindex;   // macvlan 父设备接口索引（Master ifindex）
 };
 _Static_assert(sizeof(struct eip_target) == 16, "struct eip_target size must be 16 bytes");
@@ -113,21 +114,23 @@ static __always_inline int redirect_to_target(struct __sk_buff *skb, void *data,
     // 绕过 OVS/localnet 直接二层重定向至容器口（如 Underlay veth-pair）时，
     // 若入站报文携带 802.1Q/802.1AD VLAN Tag（含硬件 offload vlan_tci 或内联 VLAN 头），
     // 需先剥除 VLAN 封装，避免无 VLAN 子接口的容器网卡无法在 IP 层接收。
-    #pragma unroll
-    for (int i = 0; i < 2; i++) {
-        void *cur_data = (void *)(long)skb->data;
-        void *cur_data_end = (void *)(long)skb->data_end;
-        struct ethhdr *eth = cur_data;
-        if ((void *)(eth + 1) > cur_data_end) {
-            return TC_ACT_SHOT;
-        }
-        if (!skb->vlan_present &&
-            eth->h_proto != bpf_htons(ETH_P_8021Q) &&
-            eth->h_proto != bpf_htons(ETH_P_8021AD)) {
-            break;
-        }
-        if (bpf_skb_vlan_pop(skb) < 0) {
-            return TC_ACT_SHOT;
+    if (target->is_veth) {
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            void *cur_data = (void *)(long)skb->data;
+            void *cur_data_end = (void *)(long)skb->data_end;
+            struct ethhdr *eth = cur_data;
+            if ((void *)(eth + 1) > cur_data_end) {
+                return TC_ACT_SHOT;
+            }
+            if (!skb->vlan_present &&
+                eth->h_proto != bpf_htons(ETH_P_8021Q) &&
+                eth->h_proto != bpf_htons(ETH_P_8021AD)) {
+                break;
+            }
+            if (bpf_skb_vlan_pop(skb) < 0) {
+                return TC_ACT_SHOT;
+            }
         }
     }
 
