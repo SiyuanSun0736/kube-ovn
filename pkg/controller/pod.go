@@ -2078,20 +2078,6 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 	// ignore to return all existing subnets to clean its ip crd
 	ignoreSubnetNotExist := !pod.DeletionTimestamp.IsZero()
 
-	var externalNAD types.NamespacedName
-	if gwName := pod.Annotations[util.VpcNatGatewayAnnotation]; gwName != "" && !ignoreSubnetNotExist {
-		gw, err := c.vpcNatGatewayLister.Get(gwName)
-		if err != nil {
-			return nil, fmt.Errorf("get NAT gateway %s for pod %s/%s: %w", gwName, pod.Namespace, pod.Name, err)
-		}
-		if gw.Spec.NoDefaultEIP && c.natGwNamespace(gw) == pod.Namespace {
-			externalNAD.Namespace, externalNAD.Name, err = c.getExternalSubnetNad(gw)
-			if err != nil {
-				return nil, fmt.Errorf("resolve external NAD for NAT gateway %s, pod %s/%s: %w", gwName, pod.Namespace, pod.Name, err)
-			}
-		}
-	}
-
 	result := make([]*kubeovnNet, 0, len(multusNets))
 	for _, attach := range multusNets {
 		network, err := c.netAttachLister.NetworkAttachmentDefinitions(attach.Namespace).Get(attach.Name)
@@ -2211,7 +2197,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				Subnet:             subnet,
 				IsDefault:          isDefault,
 				AllowLiveMigration: allowLiveMigration,
-				DisableIPAM:        disableIPAM || (externalNAD.Namespace == attach.Namespace && externalNAD.Name == attach.Name),
+				DisableIPAM:        disableIPAM,
 				MacRequest:         attach.MacRequest,
 				IPRequest:          strings.Join(attach.IPRequest, ","),
 			}
