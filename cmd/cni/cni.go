@@ -92,6 +92,10 @@ func generateCNIResult(cniResponse *request.CniResponse, netns string) current.R
 		Mtu:     cniResponse.Mtu,
 		Sandbox: netns,
 	}
+	if cniResponse.IPAddress == "" {
+		result.Interfaces = []*current.Interface{&podIface}
+		return result
+	}
 	switch cniResponse.Protocol {
 	case kubeovnv1.ProtocolIPv4:
 		ip, route := assignV4Address(cniResponse.IPAddress, cniResponse.Gateway, mask)

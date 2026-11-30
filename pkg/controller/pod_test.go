@@ -2067,3 +2067,114 @@ func TestHandleDeletePodStaleStsSnapshot(t *testing.T) {
 		require.NoError(t, err, "a pod restart of a live statefulset must keep its ip")
 	})
 }
+
+func TestDisableIPAMAttachment(t *testing.T) {
+	const provider = "wan.default.ovn"
+	const mac = "02:00:00:aa:bb:cc"
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ordinary", Namespace: "default", Annotations: map[string]string{nadv1.NetworkAttachmentAnnot: `[{"name":"wan","mac":"` + mac + `"}]`}}}
+	subnet := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "external"}, Spec: kubeovnv1.SubnetSpec{Provider: provider, Vlan: "vlan-a", CIDRBlock: "192.0.2.0/24", Gateway: "192.0.2.1", EnableDHCP: true}}
+	vlan := &kubeovnv1.Vlan{ObjectMeta: metav1.ObjectMeta{Name: "vlan-a"}, Spec: kubeovnv1.VlanSpec{Provider: "pn-test"}}
+	nad := &nadv1.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "wan", Namespace: "default"}, Spec: nadv1.NetworkAttachmentDefinitionSpec{Config: `{"plugins":[{"type":"kube-ovn","disableIPAM":true},{"type":"portmap"}]}`}}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad}, Pods: []*corev1.Pod{pod}, Subnets: []*kubeovnv1.Subnet{subnet}, Vlans: []*kubeovnv1.Vlan{vlan}})
+	require.NoError(t, err)
+	c := fc.fakeController
+	nets, err := c.getPodAttachmentNet(pod)
+	require.NoError(t, err)
+	require.Len(t, nets, 1)
+	require.True(t, nets[0].DisableIPAM)
+	c.ipam = nil // No allocator is needed for this attachment.
+	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(subnet.Name, ovs.PodNameToPortName(pod.Name, pod.Namespace, provider), "", mac, pod.Name, pod.Namespace, false, "", "", false, gomock.Any(), "").Return(nil)
+	allocated, err := c.reconcileAllocateSubnets(pod, nets)
+	require.NoError(t, err)
+	require.Equal(t, "true", allocated.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)])
+	require.Equal(t, mac, allocated.Annotations[fmt.Sprintf(util.MacAddressAnnotationTemplate, provider)])
+	require.Equal(t, "pn-test", allocated.Annotations[fmt.Sprintf(util.ProviderNetworkTemplate, provider)])
+	require.Equal(t, subnet.Spec.CIDRBlock, allocated.Annotations[fmt.Sprintf(util.CidrAnnotationTemplate, provider)])
+	require.Equal(t, subnet.Spec.Gateway, allocated.Annotations[fmt.Sprintf(util.GatewayAnnotationTemplate, provider)])
+	require.NotContains(t, allocated.Annotations, fmt.Sprintf(util.IPAddressAnnotationTemplate, provider))
+	ips, err := c.config.KubeOvnClient.KubeovnV1().IPs().List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Empty(t, ips.Items)
+}
+
+func TestOVNAttachmentIPAMMode(t *testing.T) {
+	for _, tc := range []struct {
+		config   string
+		disabled bool
+	}{
+		{`{"type":"kube-ovn"}`, false},
+		{`{"type":"kube-ovn","disableIPAM":true}`, true},
+		{`{"plugins":[{"type":"other","disableIPAM":"unrelated"},{"type":"kube-ovn","disableIPAM":false}]}`, false},
+		{`{"plugins":[{"type":"other"},{"type":"kube-ovn","disableIPAM":true}]}`, true},
+	} {
+		conf, err := loadNetConf([]byte(tc.config))
+		require.NoError(t, err)
+		require.True(t, util.IsOvnNetwork(conf))
+		disabled, err := attachmentIPAMDisabled([]byte(tc.config), conf)
+		require.NoError(t, err)
+		require.Equal(t, tc.disabled, disabled)
+	}
+	conf, err := loadNetConf([]byte(`{"type":"macvlan","ipam":{"type":"kube-ovn"}}`))
+	require.NoError(t, err)
+	require.False(t, util.IsOvnNetwork(conf))
+	data := []byte(`{"type":"kube-ovn","disableIPAM":"true"}`)
+	conf, err = loadNetConf(data)
+	require.NoError(t, err)
+	_, err = attachmentIPAMDisabled(data, conf)
+	require.Error(t, err)
+}
+
+func TestSubnetLookupKeepsConflistProvider(t *testing.T) {
+	nad := &nadv1.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "wan", Namespace: "default"}, Spec: nadv1.NetworkAttachmentDefinitionSpec{Config: `{"plugins":[{"type":"kube-ovn"},{"type":"portmap"}]}`}}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad}})
+	require.NoError(t, err)
+	subnets := []*kubeovnv1.Subnet{
+		{Spec: kubeovnv1.SubnetSpec{Provider: "wan.default.ovn"}},
+		{Spec: kubeovnv1.SubnetSpec{Provider: "wan.default"}},
+	}
+	subnet, err := fc.fakeController.findSubnetByNetworkAttachmentDefinition(nad.Namespace, nad.Name, subnets)
+	require.NoError(t, err)
+	require.Equal(t, "wan.default", subnet.Spec.Provider)
+}
+
+func TestNatGatewayExternalAttachmentIPAM(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		noDefaultEIP, disableIPAM, wantNoIP bool
+	}{
+		{"gateway_only", true, false, false},
+		{"nad_only", false, true, true},
+		{"both", true, true, true},
+		{"neither", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lan := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "lan"}, Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider}}
+			wan := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "external"}, Spec: kubeovnv1.SubnetSpec{Provider: "wan.default.ovn"}}
+			config := `{"type":"kube-ovn"}`
+			if tc.disableIPAM {
+				config = `{"type":"kube-ovn","disableIPAM":true}`
+			}
+			nad := &nadv1.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "wan", Namespace: "default"}, Spec: nadv1.NetworkAttachmentDefinitionSpec{Config: config}}
+			gw := &kubeovnv1.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw"}, Spec: kubeovnv1.VpcNatGatewaySpec{Namespace: "default", Subnet: lan.Name, LanIP: "10.0.0.2", ExternalSubnets: []string{wan.Name}, NoDefaultEIP: tc.noDefaultEIP}}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{lan, wan}, NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad}})
+			require.NoError(t, err)
+			c := fc.fakeController
+			sts, err := c.genNatGwStatefulSet(gw, nil, 0)
+			require.NoError(t, err)
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "gw-0", Namespace: "default", Annotations: sts.Spec.Template.Annotations}}
+			require.Equal(t, gw.Spec.LanIP, pod.Annotations[util.IPAddressAnnotation])
+			nets, err := c.getPodAttachmentNet(pod)
+			require.NoError(t, err)
+			require.Len(t, nets, 1)
+			require.Equal(t, tc.wantNoIP, nets[0].DisableIPAM)
+			if tc.wantNoIP {
+				c.ipam = nil // No allocator may be consulted, even for a single address family.
+				v4, v6, mac, _, err := c.acquireAddress(pod, nets[0])
+				require.NoError(t, err)
+				require.Empty(t, v4)
+				require.Empty(t, v6)
+				require.NotEmpty(t, mac)
+			}
+		})
+	}
+}

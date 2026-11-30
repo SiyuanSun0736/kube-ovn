@@ -76,6 +76,14 @@ func GenNatGwPodName(name string) string {
 	return GenNatGwPodNameWithPrefix(VpcNatGwNamePrefix, name)
 }
 
+// GenNatGwHostVethAlias identifies the host-side veth for an interface of a specific Pod instance.
+func GenNatGwHostVethAlias(podUID, ifName string) string {
+	if podUID == "" || ifName == "" {
+		return ""
+	}
+	return podUID + "/" + ifName
+}
+
 // GenNatGwPodNameWithPrefix returns the full name of the NAT gateway pod within a StatefulSet
 // with an explicit name prefix.
 func GenNatGwPodNameWithPrefix(prefix, name string) string {

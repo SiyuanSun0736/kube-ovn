@@ -1519,10 +1519,8 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 			klog.Error(err)
 			return nil, err
 		}
-	} else {
-		// NAT gateway uses no-IPAM mode in network attachment definition when NoDefaultEIP is enabled
-		// This allows macvlan/other CNI plugins to work without IP allocation from Kube-OVN
-		klog.Infof("skipping IP allocation for NAT gateway %s (NoDefaultEIP enabled)", gw.Name)
+	} else if !util.IsOvnProvider(net1Subnet.Spec.Provider) {
+		// Legacy macvlan attachments without an IPAM delegate need no kube-ovn allocation.
 		templateAnnotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, net1Subnet.Spec.Provider)] = "true"
 	}
 

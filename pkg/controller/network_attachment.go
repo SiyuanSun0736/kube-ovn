@@ -3,8 +3,11 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"time"
 
+	cnitypes "github.com/containernetworking/cni/pkg/types"
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/logging"
 	multustypes "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
@@ -80,15 +83,47 @@ func (c *Controller) StartNetAttachInformerFactory(ctx context.Context) {
 }
 
 func loadNetConf(bytes []byte) (*multustypes.DelegateNetConf, error) {
-	delegateConf := &multustypes.DelegateNetConf{}
-	if err := json.Unmarshal(bytes, &delegateConf.Conf); err != nil {
+	var config struct {
+		cnitypes.PluginConf
+		Plugins []*json.RawMessage `json:"plugins"`
+	}
+	if err := json.Unmarshal(bytes, &config); err != nil {
 		return nil, logging.Errorf("LoadDelegateNetConf: error unmarshalling delegate config: %v", err)
 	}
-
-	if delegateConf.Conf.Type == "" {
+	delegateConf := &multustypes.DelegateNetConf{Conf: config.PluginConf}
+	if config.Type == "" {
+		// Multus and its callers dereference plugin entries directly.
+		if len(config.Plugins) == 0 || slices.Contains(config.Plugins, nil) {
+			return nil, errors.New("NAD config requires a non-empty list of plugin objects")
+		}
 		if err := multustypes.LoadDelegateNetConfList(bytes, delegateConf); err != nil {
 			return nil, logging.Errorf("LoadDelegateNetConf: failed with: %v", err)
 		}
 	}
 	return delegateConf, nil
+}
+
+// attachmentIPAMDisabled reads the kube-ovn-specific field from the plugin selected by IsOvnNetwork.
+func attachmentIPAMDisabled(data []byte, conf *multustypes.DelegateNetConf) (bool, error) {
+	if conf.ConfListPlugin {
+		var list struct {
+			Plugins []json.RawMessage `json:"plugins"`
+		}
+		if err := json.Unmarshal(data, &list); err != nil {
+			return false, err
+		}
+		for i, plugin := range conf.ConfList.Plugins {
+			if plugin.Type == util.CniTypeName {
+				data = list.Plugins[i]
+				break
+			}
+		}
+	}
+	var options struct {
+		DisableIPAM bool `json:"disableIPAM"`
+	}
+	if err := json.Unmarshal(data, &options); err != nil {
+		return false, err
+	}
+	return options.DisableIPAM, nil
 }
