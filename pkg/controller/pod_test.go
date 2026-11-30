@@ -2153,10 +2153,10 @@ func TestNatGatewayExternalAttachmentIPAM(t *testing.T) {
 				config = `{"type":"kube-ovn","disableIPAM":true}`
 			}
 			nad := &nadv1.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "wan", Namespace: "default"}, Spec: nadv1.NetworkAttachmentDefinitionSpec{Config: config}}
-			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{lan, wan}, NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad}})
+			gw := &kubeovnv1.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw"}, Spec: kubeovnv1.VpcNatGatewaySpec{Namespace: "default", Subnet: lan.Name, LanIP: "10.0.0.2", ExternalSubnets: []string{wan.Name}, NoDefaultEIP: tc.noDefaultEIP}}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}, Subnets: []*kubeovnv1.Subnet{lan, wan}, NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad}})
 			require.NoError(t, err)
 			c := fc.fakeController
-			gw := &kubeovnv1.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw"}, Spec: kubeovnv1.VpcNatGatewaySpec{Subnet: lan.Name, LanIP: "10.0.0.2", ExternalSubnets: []string{wan.Name}, NoDefaultEIP: tc.noDefaultEIP}}
 			sts, err := c.genNatGwStatefulSet(gw, nil, 0)
 			require.NoError(t, err)
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "gw-0", Namespace: "default", Annotations: sts.Spec.Template.Annotations}}
