@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -16,6 +17,58 @@ import (
 	ovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
+
+func TestValidateVpcNatGWBFDRequirement(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, ovnv1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	for _, tc := range []struct {
+		name     string
+		replicas int32
+		port     *ovnv1.BFDPort
+		wantErr  string
+	}{
+		{name: "single replica without BFD", replicas: 1},
+		{name: "missing port", replicas: 2, wantErr: "require an enabled IPv4 bfdPort"},
+		{name: "disabled port", replicas: 2, port: &ovnv1.BFDPort{IP: "10.0.0.254"}, wantErr: "require an enabled IPv4 bfdPort"},
+		{name: "empty address", replicas: 2, port: &ovnv1.BFDPort{Enabled: true}, wantErr: "require an IPv4 bfdPort address"},
+		{name: "IPv6 only", replicas: 2, port: &ovnv1.BFDPort{Enabled: true, IP: "2001:db8::254"}, wantErr: "require an IPv4 bfdPort address"},
+		{name: "IPv4 before port is ready", replicas: 2, port: &ovnv1.BFDPort{Enabled: true, IP: "10.0.0.254"}},
+		{name: "dual stack", replicas: 2, port: &ovnv1.BFDPort{Enabled: true, IP: "10.0.0.254,2001:db8::254"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vpc := &ovnv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}, Spec: ovnv1.VpcSpec{BFDPort: tc.port}}
+			lan := &ovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "lan"}, Spec: ovnv1.SubnetSpec{CIDRBlock: "10.0.0.0/24"}}
+			wan := &ovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "wan"}, Spec: ovnv1.SubnetSpec{Vlan: "public", Provider: "wan.default.ovn"}}
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: util.VpcNatConfig, Namespace: metav1.NamespaceSystem}}
+			reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vpc, lan, wan, cm).Build()
+			hook := &ValidatingHook{cache: &hookCache{reader: reader}}
+			gateway := &ovnv1.VpcNatGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "public", Annotations: map[string]string{
+					util.NatGatewayHANeighborMAC: "02:00:00:00:00:01",
+					util.NatGatewayHAProbeIP:     "192.0.2.1",
+				}},
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Replicas:        tc.replicas,
+					Vpc:             vpc.Name,
+					Subnet:          lan.Name,
+					LanIP:           "10.0.0.2",
+					ExternalSubnets: []string{wan.Name},
+					NoDefaultEIP:    true,
+					DataplaneMode:   util.NatDataplaneModeStatelessNft,
+				},
+			}
+			err := hook.ValidateVpcNatGW(t.Context(), gateway)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
 
 func TestValidateIptablesDnatProtocol(t *testing.T) {
 	t.Parallel()

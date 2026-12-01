@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,15 +242,20 @@ func TestHAStatelessPolicySurvivesPrimaryLoss(t *testing.T) {
 		noTC    bool
 		noGuard bool
 		noBFD   bool
+		oldPeer bool
+		noPort  bool
 	}{
 		{name: "only secondary"},
 		{name: "secondary restarted before replay", restart: true},
 		{name: "TC not ready", noTC: true},
 		{name: "ARP guard not ready", noGuard: true},
 		{name: "BFD sidecar missing", noBFD: true},
+		{name: "BFD sidecar still uses the old peer", oldPeer: true},
+		{name: "VPC BFD port unavailable", noPort: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := q.DeepCopy()
+			vpc := v.DeepCopy()
 			if tc.restart {
 				pod.Status.ContainerStatuses[0].ContainerID = "containerd://new"
 			}
@@ -262,18 +268,25 @@ func TestHAStatelessPolicySurvivesPrimaryLoss(t *testing.T) {
 			if tc.noBFD {
 				pod.Spec.Containers = nil
 			}
+			if tc.oldPeer {
+				vpc.Spec.BFDPort.IP = "10.0.0.253"
+				vpc.Status.BFDPort.IP = vpc.Spec.BFDPort.IP
+			}
+			if tc.noPort {
+				vpc.Status.BFDPort = ovn.BFDPortStatus{}
+			}
 			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*ovn.VpcNatGateway{g}, IptablesEIPs: []*ovn.IptablesEIP{e}, Pods: []*core.Pod{pod}})
 			require.NoError(t, err)
-			wantDrop := tc.restart || tc.noTC || tc.noGuard || tc.noBFD
-			owner := map[string]string{natHABFDOwner: v.Name}
+			wantDrop := tc.restart || tc.noTC || tc.noGuard || tc.noBFD || tc.oldPeer || tc.noPort
+			owner := map[string]string{natHABFDOwner: vpc.Name}
 			if !wantDrop {
-				fc.mockOvnClient.EXPECT().CreateBFD(v.Status.BFDPort.Name, "10.0.0.3", 1000, 1000, 3, owner).
+				fc.mockOvnClient.EXPECT().CreateBFD(vpc.Status.BFDPort.Name, "10.0.0.3", 1000, 1000, 3, owner).
 					Return(&ovnnb.BFD{UUID: "bfd-b", ExternalIDs: owner}, nil)
 			}
 			sessions := map[string]string{}
-			routes, err := fc.fakeController.resolveStatelessPolicies(v, sessions)
+			routes, err := fc.fakeController.resolveStatelessPolicies(vpc, sessions)
 			require.NoError(t, err)
-			require.Empty(t, v.Spec.PolicyRoutes[0].NextHopIP)
+			require.Empty(t, vpc.Spec.PolicyRoutes[0].NextHopIP)
 			if wantDrop {
 				require.Equal(t, ovn.PolicyRouteActionDrop, routes[0].Action)
 				require.Empty(t, routes[0].NextHopIP)
@@ -285,4 +298,49 @@ func TestHAStatelessPolicySurvivesPrimaryLoss(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHAStatelessPolicyUpdatesBFDReferences(t *testing.T) {
+	fc, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	c := fc.fakeController
+	const vpc = "tenant"
+	owner := map[string]string{natHABFDOwner: vpc}
+	sessions := map[string]string{"10.0.0.2": "bfd-a", "10.0.0.3": "bfd-b"}
+	original := &ovnnb.LogicalRouterPolicy{
+		UUID: "policy-id", Priority: 21100, Match: "ip4.src == 10.0.0.8",
+		Action: "drop", ExternalIDs: map[string]string{"vendor": "kube-ovn"},
+	}
+	existing := []*ovnnb.LogicalRouterPolicy{original}
+	desired := &ovn.PolicyRoute{Priority: original.Priority, Match: original.Match, StatelessEIP: "public"}
+	for _, step := range []struct {
+		action ovn.PolicyRouteAction
+		hops   []string
+		ids    []string
+	}{
+		{ovn.PolicyRouteActionReroute, []string{"10.0.0.2", "10.0.0.3"}, []string{"bfd-a", "bfd-b"}},
+		{ovn.PolicyRouteActionReroute, []string{"10.0.0.3"}, []string{"bfd-b"}},
+		{ovn.PolicyRouteActionDrop, nil, nil},
+	} {
+		desired.Action = step.action
+		desired.NextHopIP = strings.Join(step.hops, ",")
+		want := *original
+		want.Action = string(step.action)
+		want.Nexthops = step.hops
+		want.BFDSessions = step.ids
+		if len(step.ids) > 0 {
+			want.ExternalIDs = map[string]string{"vendor": "kube-ovn", natHABFDOwner: vpc}
+		}
+		fc.mockOvnClient.EXPECT().UpdateLogicalRouterPolicy(&want, &want.Action, &want.Nexthops, &want.Nexthop, &want.BFDSessions, &want.ExternalIDs).Return(nil)
+		require.NoError(t, c.updateStatelessPolicyMembers(vpc, existing, []*ovn.PolicyRoute{desired}, sessions))
+		require.Equal(t, &want, existing[0])
+		require.NoError(t, c.updateStatelessPolicyMembers(vpc, existing, []*ovn.PolicyRoute{desired}, sessions))
+	}
+
+	fc.mockOvnClient.EXPECT().FindBFD(owner).Return([]ovnnb.BFD{
+		{UUID: "bfd-a", DstIP: "10.0.0.2"},
+		{UUID: "bfd-b", DstIP: "10.0.0.3"},
+	}, nil)
+	fc.mockOvnClient.EXPECT().DeleteBFD("bfd-a").Return(nil)
+	require.NoError(t, c.pruneNatHABFD(vpc, map[string]string{"10.0.0.3": "bfd-b"}))
 }
