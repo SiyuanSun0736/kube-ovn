@@ -745,13 +745,19 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 	name := pod.Name
 	klog.Infof("sync pod %s/%s allocated", namespace, name)
 
+	addressRequest, err := c.prepareNatHAPodAddressRequest(pod, needAllocatePodNets)
+	if err != nil {
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", err.Error())
+		klog.Error(err)
+		return nil, err
+	}
+
 	vipsMap := c.getVirtualIPs(pod, needAllocatePodNets)
 	isVMPod, vmName := isVMPod(pod)
 	podType := getPodType(pod)
 	podName := c.getNameByPod(pod)
 	// todo: isVmPod, getPodType, getNameByPod has duplicated logic
 
-	var err error
 	var vmKey string
 	if isVMPod && c.config.EnableKeepVMIP {
 		vmKey = fmt.Sprintf("%s/%s", namespace, vmName)
@@ -760,7 +766,7 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 	patch := util.KVPatch{}
 	for _, podNet := range needAllocatePodNets {
 		// the subnet may changed when alloc static ip from the latter subnet after ns supports multi subnets
-		v4IP, v6IP, mac, subnet, err := c.acquireAddress(pod, podNet)
+		v4IP, v6IP, mac, subnet, err := c.acquireAddress(addressRequest, podNet)
 		if err != nil {
 			c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", err.Error())
 			klog.Error(err)
@@ -2252,13 +2258,6 @@ func (c *Controller) validatePodIP(podName, subnetName, ipv4, ipv6 string) (bool
 }
 
 func (c *Controller) acquireAddress(pod *v1.Pod, podNet *kubeovnNet) (string, string, string, *kubeovnv1.Subnet, error) {
-	// The shared HA template must not request the primary LAN IP for ordinal one.
-	// Apply the primary-only request on a private copy; existing StatefulSet IPAM
-	// identity handles allocation/reuse of the secondary's address.
-	if gw := natGwNameFromStatefulSetOwner(pod); gw != "" && pod.Name == util.GenNatGwPodName(gw) && pod.Annotations[natHAPrimaryProvider] == podNet.ProviderName && pod.Annotations[natHAPrimaryIP] != "" {
-		pod = pod.DeepCopy()
-		pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] = pod.Annotations[natHAPrimaryIP]
-	}
 	if podNet.DisableIPAM {
 		if podNet.IPRequest != "" || pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] != "" {
 			return "", "", "", nil, fmt.Errorf("pod %s/%s requests an IP on provider %s with disableIPAM", pod.Namespace, pod.Name, podNet.ProviderName)

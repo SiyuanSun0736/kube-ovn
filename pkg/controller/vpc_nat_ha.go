@@ -517,6 +517,42 @@ const (
 	natHAPrimaryIP       = "ovn.kubernetes.io/nat_gateway_primary_ip"
 )
 
+// prepareNatHAPodAddressRequest checks the current attachments before allocating
+// addresses and restores the primary LAN request omitted from the shared template.
+func (c *Controller) prepareNatHAPodAddressRequest(pod *core.Pod, networks []*kubeovnNet) (*core.Pod, error) {
+	if pod.Annotations[util.NatGatewayHAInterfaceOnly] != "true" {
+		return pod, nil
+	}
+	gwName := natGwNameFromStatefulSetOwner(pod)
+	if gwName == "" {
+		return pod, nil
+	}
+	gw, err := c.vpcNatGatewayLister.Get(gwName)
+	if err != nil {
+		return nil, fmt.Errorf("pod %s/%s: get HA NAT gateway %s: %w", pod.Namespace, pod.Name, gwName, err)
+	}
+
+	wanSubnet := util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)
+	request := pod
+	for _, network := range networks {
+		switch network.Subnet.Name {
+		case wanSubnet:
+			if !network.DisableIPAM {
+				return nil, fmt.Errorf("pod %s/%s gateway %s: WAN provider %s requires disableIPAM", pod.Namespace, pod.Name, gwName, network.ProviderName)
+			}
+		case gw.Spec.Subnet:
+			if network.DisableIPAM {
+				return nil, fmt.Errorf("pod %s/%s gateway %s: LAN provider %s requires IPAM", pod.Namespace, pod.Name, gwName, network.ProviderName)
+			}
+			if lanIP := pod.Annotations[natHAPrimaryIP]; lanIP != "" && pod.Name == util.GenNatGwPodName(gwName) && network.ProviderName == pod.Annotations[natHAPrimaryProvider] {
+				request = pod.DeepCopy()
+				request.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, network.ProviderName)] = lanIP
+			}
+		}
+	}
+	return request, nil
+}
+
 func configureHAStatefulSet(sts *apps.StatefulSet, g *ovn.VpcNatGateway, provider string) {
 	sts.Spec.Replicas = &g.Spec.Replicas
 	sts.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{Type: apps.OnDeleteStatefulSetStrategyType}
