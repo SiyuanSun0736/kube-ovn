@@ -90,10 +90,11 @@ for mode in fip dnat; do
     fi
     if [[ $mode == dnat ]]; then
         run_gw "$primary" dnat-add "$map"
+        check=(ha-primary-dnat-check "${rule[@]:1}")
         # The primary's normal DNAT remains installed for eventual rollback.
     else
         run_gw "$primary" stateless-fip-add "$map"
-
+        check=(stateless-primary-check "${rule[@]}")
     fi
     configure "$primary" panet1 2 "${rule[@]}"
     configure "$mirror" pbnet1 3 "${rule[@]}"
@@ -109,13 +110,15 @@ for mode in fip dnat; do
     done
     run_gw "$mirror" stateless-mirror-set
     if request "$port" 2>/dev/null; then echo 'removed mirror still serves traffic' >&2; exit 1; fi
+    run_gw "$primary" stateless-mirror-set
+    # Removing the HA table leaves the primary's single-replica rules intact.
+    run_gw "$primary" "${check[@]}"
     if [[ $mode == dnat ]]; then
-        run_gw "$primary" stateless-mirror-set
         run_gw "$primary" dnat-del "$key"
     else
         run_gw "$primary" stateless-fip-del "$key"
     fi
-    if run_gw "$primary" stateless-primary-check "${rule[@]}"; then exit 1; fi
+    if run_gw "$primary" "${check[@]}"; then exit 1; fi
 done
 # Real UDP request/reply with ingress on the primary and reverse rewrite on the secondary.
 run_gw "$primary" dnat-add "$vip,53,udp,10.20.0.10,8053"

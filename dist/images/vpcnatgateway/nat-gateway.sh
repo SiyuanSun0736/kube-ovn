@@ -2655,11 +2655,31 @@ function ha_public_restore() {
     ip link set dev "$EXTERNAL_INTERFACE" arp on
 }
 
+# Build the packet rewrite shared by the stateless NAT and HA tables.
+# Pass d or s for the destination or source, followed by the address and
+# (for DNAT) the protocol and port.
+function stateless_rewrite() {
+    printf 'ip %saddr set %s' "$1" "$2"
+    if [[ -n ${3:-} ]]; then
+        printf ' %s %sport set %s' "$3" "$1" "$4"
+    fi
+}
+
+function ha_public_routes_ready() {
+    ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default' &&
+    ip -4 route get "$1" | grep -Fq " dev $VPC_INTERFACE "
+}
+
+function ha_primary_path_ready() {
+    ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$1" &&
+    ha_public_routes_ready "$2"
+}
+
 # Atomically replace this replica's public mapping. The node speaker uses the
 # local veth MAC for ingress, independently of the shared /32's ARP state.
 function stateless_mirror_set() {
     local tbl=kube_ovn_stateless_mirror mode=${1:-} vip=${2:-} backend=${3:-}
-    local proto=${4:-} ext=${5:-} int=${6:-} in_match="" out_match="" in_set="" out_set=""
+    local proto=${4:-} ext=${5:-} int=${6:-} in_match="" out_match=""
     if (( $# == 0 )); then
         nft_del_safe delete table ip "$tbl"
         return $?
@@ -2670,8 +2690,10 @@ function stateless_mirror_set() {
         fip:3) ;;
         dnat:6)
             [[ $proto == tcp || $proto == udp ]] && stateless_port "$ext" && stateless_port "$int" || return 1
-            in_match="$proto dport $((10#$ext))"; out_match="$proto sport $((10#$int))"
-            in_set="$proto dport set $((10#$int))"; out_set="$proto sport set $((10#$ext))" ;;
+            ext=$((10#$ext))
+            int=$((10#$int))
+            in_match="$proto dport $ext"
+            out_match="$proto sport $int" ;;
         *) return 1 ;;
     esac
     # Legacy setup during the transition still uses the configured on-link gateway.
@@ -2679,8 +2701,7 @@ function stateless_mirror_set() {
         stateless_ipv4 "$GATEWAY_V4" && ip -4 route replace default via "$GATEWAY_V4" dev "$EXTERNAL_INTERFACE" onlink || return 1
     fi
     # Without both directions routed correctly the instance must not be advertised.
-    ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default' || return 1
-    ip -4 route get "$backend" | grep -Fq " dev $VPC_INTERFACE " || return 1
+    ha_public_routes_ready "$backend" || return 1
     local probe_rule="" hairpin_rule=""
     if [[ -n ${HA_PROBE_RULE:-} ]]; then
         probe_rule="add rule ip $tbl pre iifname \"$EXTERNAL_INTERFACE\" $HA_PROBE_RULE"
@@ -2694,9 +2715,9 @@ add chain ip $tbl pre { type filter hook prerouting priority -251; policy accept
 add chain ip $tbl post { type filter hook postrouting priority 98; policy accept; }
 $probe_rule
 $hairpin_rule
-add rule ip $tbl pre iifname "$EXTERNAL_INTERFACE" ip daddr $vip $in_match notrack ip daddr set $backend $in_set
+add rule ip $tbl pre iifname "$EXTERNAL_INTERFACE" ip daddr $vip $in_match notrack $(stateless_rewrite d "$backend" "$proto" "$int")
 add rule ip $tbl pre iifname "$VPC_INTERFACE" fib daddr oifname "$EXTERNAL_INTERFACE" ip saddr $backend $out_match notrack
-add rule ip $tbl post iifname "$VPC_INTERFACE" oifname "$EXTERNAL_INTERFACE" ct state untracked ip saddr $backend $out_match ip saddr set $vip $out_set
+add rule ip $tbl post iifname "$VPC_INTERFACE" oifname "$EXTERNAL_INTERFACE" ct state untracked ip saddr $backend $out_match $(stateless_rewrite s "$vip" "$proto" "$ext")
 NFT
 }
 
@@ -2708,33 +2729,20 @@ function ha_primary_dnat_check() {
     local vip=$1 backend=$2 proto=$3 ext=$4 int=$5
     stateless_ipv4 "$vip" && stateless_ipv4 "$backend" && stateless_port "$ext" && stateless_port "$int" || return 1
     [[ $proto == tcp || $proto == udp ]] || return 1
-    ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$vip" || return 1
-    ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default' || return 1
-    ip -4 route get "$backend" | grep -Fq " dev $VPC_INTERFACE " || return 1
+    ha_primary_path_ready "$vip" "$backend" || return 1
     "$iptables_cmd" -t nat -C SHARED_DNAT -p "$proto" -d "$vip" --dport "$ext" -j DNAT --to-destination "$backend:$int"
 }
 
-function stateless_primary_check() {
-    local mode=$1 vip=$2 backend=$3 proto=${4:-} ext=${5:-} int=${6:-}
+# The primary's normal FIP writer already uses the stateless table.
+function ha_primary_fip_check() {
+    local vip=$1 backend=$2
     local tbl=kube_ovn_stateless_nat suffix=${vip//./_}
     stateless_ipv4 "$vip" && stateless_ipv4 "$backend" || return 1
-    ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$vip" || return 1
-    ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default' || return 1
-    ip -4 route get "$backend" | grep -Fq " dev $VPC_INTERFACE " || return 1
-    case "$mode:$#" in
-        fip:3)
-            nft get element ip "$tbl" sl_fip_dnat "{ $vip }" >/dev/null &&
-            nft get element ip "$tbl" sl_fip_snat "{ $backend }" >/dev/null &&
-            nft -nn list chain ip "$tbl" "sl_fin_$suffix" | grep -Fq "ip daddr set $backend" &&
-            nft -nn list chain ip "$tbl" "sl_fout_$suffix" | grep -Fq "ip saddr set $vip" ;;
-        dnat:6)
-            [[ $proto == tcp || $proto == udp ]] && stateless_port "$ext" && stateless_port "$int" || return 1
-            nft get element ip "$tbl" sl_dnat_in "{ $proto . $ext . $vip }" >/dev/null &&
-            nft get element ip "$tbl" sl_dnat_out "{ $proto . $int . $backend }" >/dev/null &&
-            nft -nn list chain ip "$tbl" "sl_din_${proto}_${suffix}_$ext" | grep -Fq "ip daddr set $backend $proto dport set $int" &&
-            nft -nn list chain ip "$tbl" "sl_dout_${proto}_${suffix}_$ext" | grep -Fq "ip saddr set $vip $proto sport set $ext" ;;
-        *) return 1 ;;
-    esac
+    ha_primary_path_ready "$vip" "$backend" || return 1
+    nft get element ip "$tbl" sl_fip_dnat "{ $vip }" >/dev/null &&
+    nft get element ip "$tbl" sl_fip_snat "{ $backend }" >/dev/null &&
+    nft -nn list chain ip "$tbl" "sl_fin_$suffix" | grep -Fq "$(stateless_rewrite d "$backend")" &&
+    nft -nn list chain ip "$tbl" "sl_fout_$suffix" | grep -Fq "$(stateless_rewrite s "$vip")"
 }
 
 # stateless_init 初始化全局无状态表、Map 容器及基础 Hook 链，开销恒定为 1 对 Hook。
@@ -2800,10 +2808,10 @@ function stateless_fip_add_rule() {
 add table ip kube_ovn_stateless_nat
 add chain ip kube_ovn_stateless_nat $in_chain
 flush chain ip kube_ovn_stateless_nat $in_chain
-add rule ip kube_ovn_stateless_nat $in_chain notrack ip daddr set $internal_ip
+add rule ip kube_ovn_stateless_nat $in_chain notrack $(stateless_rewrite d "$internal_ip")
 add chain ip kube_ovn_stateless_nat $out_chain
 flush chain ip kube_ovn_stateless_nat $out_chain
-add rule ip kube_ovn_stateless_nat $out_chain ip saddr set $eip
+add rule ip kube_ovn_stateless_nat $out_chain $(stateless_rewrite s "$eip")
 add element ip kube_ovn_stateless_nat sl_fip_dnat { $eip : jump $in_chain }
 add element ip kube_ovn_stateless_nat sl_fip_snat { $internal_ip : jump $out_chain }
 add element ip kube_ovn_stateless_nat sl_notrack_ips { $internal_ip }
@@ -3032,7 +3040,7 @@ function stateless_dnat_add_rule() {
         cmds+=(
             "add chain ip kube_ovn_stateless_nat $in_chain"
             "flush chain ip kube_ovn_stateless_nat $in_chain"
-            "add rule ip kube_ovn_stateless_nat $in_chain notrack ip daddr set $b_ip $protocol dport set $b_port"
+            "add rule ip kube_ovn_stateless_nat $in_chain notrack $(stateless_rewrite d "$b_ip" "$protocol" "$b_port")"
         )
     else
         local maglev_input="" bkhash
@@ -3044,7 +3052,7 @@ function stateless_dnat_add_rule() {
             cmds+=(
                 "add chain ip kube_ovn_stateless_nat $ep_chain"
                 "flush chain ip kube_ovn_stateless_nat $ep_chain"
-                "add rule ip kube_ovn_stateless_nat $ep_chain notrack ip daddr set $b_ip $protocol dport set $b_port"
+                "add rule ip kube_ovn_stateless_nat $ep_chain notrack $(stateless_rewrite d "$b_ip" "$protocol" "$b_port")"
             )
             maglev_input+="${item} ${ep_chain}"$'\n'
         done
@@ -3062,7 +3070,7 @@ function stateless_dnat_add_rule() {
     cmds+=(
         "add chain ip kube_ovn_stateless_nat $out_chain"
         "flush chain ip kube_ovn_stateless_nat $out_chain"
-        "add rule ip kube_ovn_stateless_nat $out_chain ip saddr set $eip $protocol sport set $external_port"
+        "add rule ip kube_ovn_stateless_nat $out_chain $(stateless_rewrite s "$eip" "$protocol" "$external_port")"
         "add element ip kube_ovn_stateless_nat sl_dnat_in { $protocol . $external_port . $eip : jump $in_chain }"
     )
     for item in "${backend_list[@]}"; do
@@ -3200,7 +3208,8 @@ case $opt in
         esac ;;
     ha-primary-dnat-check) ha_primary_dnat_check "$@" ;;
     ha-primary-dnat-set) ha_primary_dnat_check "$@" && stateless_mirror_set dnat "$@" ;;
-    stateless-primary-check) stateless_primary_check "$@" ;;
+    stateless-primary-check)
+        [[ $# == 3 && $1 == fip ]] && ha_primary_fip_check "$2" "$3" ;;
     stateless-mirror-set-ifaces)
         IFS=, read -r VPC_INTERFACE EXTERNAL_INTERFACE <<< "$1"; shift
         stateless_mirror_set "$@" ;;

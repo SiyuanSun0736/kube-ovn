@@ -9,6 +9,27 @@ ut:
 	bash dist/images/vpcnatgateway/nat_gateway_limiter_test.sh
 	bash dist/images/vpcnatgateway/nat_gateway_stateless_test.sh
 
+# The existing GitHub Actions jobs run `make ut` on Linux. Keep the
+# privileged namespace test opt-in for local runs.
+ifeq ($(GITHUB_ACTIONS):$(RUNNER_OS),true:Linux)
+ut: ut-nat-gateway-netns
+endif
+
+.PHONY: ut-nat-gateway-netns
+ut-nat-gateway-netns:
+ifeq ($(GITHUB_ACTIONS):$(RUNNER_OS),true:Linux)
+	@for cmd in conntrack curl ip iptables nft ping python3 tc; do \
+		if ! command -v "$$cmd" >/dev/null; then \
+			sudo apt-get update && \
+				sudo apt-get install -y --no-install-recommends conntrack curl iproute2 iptables iputils-ping nftables python3 || exit 1; \
+			break; \
+		fi; \
+	done
+endif
+	sudo unshare --mount --net --propagation private bash -euc \
+		'mount -t tmpfs -o size=1m tmpfs /run; TMPDIR=/run exec bash "$$1"' \
+		bash dist/images/vpcnatgateway/nat_gateway_mirror_netns_test.sh
+
 .PHONY: ovs-sandbox
 ovs-sandbox: clean-ovs-sandbox
 	docker run -itd --name ut-ovs-sandbox \
