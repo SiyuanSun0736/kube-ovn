@@ -622,10 +622,11 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// WARNING: Updating the StatefulSet Pod template triggers NAT GW Pod recreation.
 	// TODO: support hot update of runtime Pod annotations directly via patch
 	routedNADChanged := oldSts.Spec.Template.Annotations[util.NatGwRoutedNADAnnotation] != newSts.Spec.Template.Annotations[util.NatGwRoutedNADAnnotation]
-	if gwChanged || needRestartRecovery || routedNADChanged || !ptr.Equal(oldSts.Spec.Replicas, newSts.Spec.Replicas) {
+	if gwChanged || needRestartRecovery || routedNADChanged || routedRolloutChanged(oldSts, newSts) || !ptr.Equal(oldSts.Spec.Replicas, newSts.Spec.Replicas) {
 		podTemplateChanged := !reflect.DeepEqual(oldSts.Spec.Template, newSts.Spec.Template)
 		klog.Warningf("updating NAT gateway StatefulSet %s/%s: gateway spec changed=%t, restart recovery=%t, container restart count=%d, pod template changed=%t; a changed pod template triggers Pod recreation",
 			newSts.Namespace, newSts.Name, gwChanged, needRestartRecovery, natGwPodContainerRestartCount, podTemplateChanged)
+		newSts.ResourceVersion = oldSts.ResourceVersion
 		if _, err := c.config.KubeClient.AppsV1().StatefulSets(c.natGwNamespace(gw)).
 			Update(context.Background(), newSts, metav1.UpdateOptions{}); err != nil {
 			err := fmt.Errorf("failed to update statefulset '%s', err: %w", newSts.Name, err)
@@ -1651,6 +1652,9 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		}
 	}
 
+	if err := c.setRoutedRollout(gw, sts); err != nil {
+		return nil, err
+	}
 	return sts, nil
 }
 
