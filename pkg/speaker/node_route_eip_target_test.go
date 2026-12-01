@@ -209,7 +209,7 @@ func TestResolveEipRedirectTargetCache(t *testing.T) {
 func TestNatGwTCRedirectTarget(t *testing.T) {
 	t.Run("nil pod", func(t *testing.T) {
 		subnet := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "ext-subnet"}}
-		_, err := natGwTCRedirectTarget(nil, subnet, "bond0", nil, nil)
+		_, err := natGwTCRedirectTarget(nil, subnet, nil, nil)
 		require.ErrorContains(t, err, "NAT gateway pod is missing")
 	})
 
@@ -219,7 +219,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 			Spec:       kubeovnv1.SubnetSpec{Provider: "invalid-provider-without-dot"},
 		}
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nat-gw", Namespace: "kube-system"}}
-		_, err := natGwTCRedirectTarget(pod, subnet, "bond0", nil, nil)
+		_, err := natGwTCRedirectTarget(pod, subnet, nil, nil)
 		require.ErrorContains(t, err, "is not a valid NAD format")
 	})
 
@@ -252,7 +252,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 		}
 
 		// 1. 成功解析直通网卡索引与 MAC
-		target, err := natGwTCRedirectTarget(pod, subnet, "", lookup, nil)
+		target, err := natGwTCRedirectTarget(pod, subnet, lookup, nil)
 		require.NoError(t, err)
 		require.Equal(t, 12, target.TargetIfindex)
 		require.Equal(t, net.HardwareAddr{2, 0, 0, 0, 0, 2}, target.TargetMAC)
@@ -267,20 +267,19 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 		}
 		for _, status := range invalidStatuses {
 			pod.Annotations[nadv1.NetworkStatusAnnot] = status
-			_, err := natGwTCRedirectTarget(pod, subnet, "", lookup, nil)
+			_, err := natGwTCRedirectTarget(pod, subnet, lookup, nil)
 			require.Error(t, err, "status %q", status)
 		}
 
 		// 3. 设备不存在时报错
 		pod.Annotations[nadv1.NetworkStatusAnnot] = `[{"name":"kube-system/wan","mac":"02:00:00:00:00:02"}]`
-		_, err = natGwTCRedirectTarget(pod, subnet, "", func(string) (netlink.Link, error) {
+		_, err = natGwTCRedirectTarget(pod, subnet, func(string) (netlink.Link, error) {
 			return nil, errors.New("link missing")
 		}, nil)
 		require.Error(t, err)
 	})
 
-	t.Run("veth ptp mode missing status", func(t *testing.T) {
-		// 非 macvlan 模式下未包含外网网卡状态时报错
+	t.Run("ptp mode is not supported", func(t *testing.T) {
 		subnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{Name: "ext-ptp"},
 			Spec:       kubeovnv1.SubnetSpec{Provider: "wan.kube-system"},
@@ -289,13 +288,14 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "vpc-nat-gw-ptp-0",
 				Namespace: "kube-system",
+				UID:       "pod-uid-ptp",
 				Annotations: map[string]string{
-					nadv1.NetworkStatusAnnot: `[{"name":"kube-system/lan","mac":"02:00:00:00:00:01"}]`,
+					nadv1.NetworkStatusAnnot: `[{"name":"kube-system/wan","interface":"net1","ips":["192.0.2.10"],"mac":"02:00:00:00:00:01"}]`,
 				},
 			},
 		}
-		_, err := natGwTCRedirectTarget(pod, subnet, "bond0", nil, nil)
-		require.ErrorContains(t, err, "has no network status for kube-system/wan")
+		_, err := natGwTCRedirectTarget(pod, subnet, nil, nil)
+		require.ErrorContains(t, err, "does not support TC redirect")
 	})
 
 	t.Run("veth ovs underlay mode via alias", func(t *testing.T) {
@@ -309,17 +309,17 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 				Namespace: "kube-system",
 				UID:       "pod-uid-123",
 				Annotations: map[string]string{
-					nadv1.NetworkStatusAnnot: `[{"name":"kube-system/public-ovn-2001","interface":"net1","mac":"02:00:00:00:00:99"}]`,
+					nadv1.NetworkStatusAnnot: `[{"name":"kube-system/public-ovn-2001","interface":"net2","mac":"02:00:00:00:00:99"}]`,
 				},
 			},
 		}
 		lookupByAlias := func(alias string) (netlink.Link, error) {
-			if alias == "pod-uid-123/net1" {
-				return &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 88, Name: "abcdef12_net1_h"}}, nil
+			if alias == "pod-uid-123/net2" {
+				return &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 88, Name: "abcdef12_net2_h"}}, nil
 			}
 			return nil, errors.New("not found")
 		}
-		target, err := natGwTCRedirectTarget(pod, subnet, "bond0", nil, lookupByAlias)
+		target, err := natGwTCRedirectTarget(pod, subnet, nil, lookupByAlias)
 		require.NoError(t, err)
 		require.Equal(t, 88, target.TargetIfindex)
 		require.Equal(t, 0, target.ParentIfindex)
@@ -348,7 +348,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 			}
 			return nil, errors.New("not found")
 		}
-		target, err := natGwTCRedirectTarget(pod, subnet, "macbond0.2000", nil, lookupByAlias)
+		target, err := natGwTCRedirectTarget(pod, subnet, nil, lookupByAlias)
 		require.NoError(t, err)
 		require.Equal(t, 99, target.TargetIfindex)
 		require.Equal(t, 0, target.ParentIfindex)
@@ -376,14 +376,14 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 			}
 			return nil, errors.New("not found")
 		}
-		target, err := natGwTCRedirectTarget(pod, subnet, "macbond0.2000", nil, lookupByAlias)
+		target, err := natGwTCRedirectTarget(pod, subnet, nil, lookupByAlias)
 		require.NoError(t, err)
 		require.Equal(t, 101, target.TargetIfindex)
 		require.Equal(t, 0, target.ParentIfindex)
 		require.Equal(t, "ae:06:1c:85:06:ec", target.TargetMAC.String())
 	})
 
-	t.Run("veth ovs underlay mode reports alias error when noIPAM fallback has no IP", func(t *testing.T) {
+	t.Run("veth-pair alias miss does not fall back to pod IP", func(t *testing.T) {
 		subnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{Name: "ext-ovn"},
 			Spec:       kubeovnv1.SubnetSpec{Provider: "public-ovn-2002.kube-system.ovn"},
@@ -394,20 +394,27 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 				UID:       "pod-uid-error",
 				Namespace: "kube-system",
 				Annotations: map[string]string{
-					nadv1.NetworkStatusAnnot:                                    `[{"name":"kube-system/public-ovn-2002","interface":"net1"}]`,
+					nadv1.NetworkStatusAnnot:                                    `[{"name":"kube-system/public-ovn-2002","interface":"net1","ips":["192.0.2.10"],"mac":"02:00:00:00:00:99"}]`,
 					"public-ovn-2002.kube-system.ovn.kubernetes.io/mac_address": "ae:06:1c:85:06:ec",
 				},
 			},
 		}
-		var aliases []string
+		aliasErr := errors.New("link alias not found")
 		lookupByAlias := func(alias string) (netlink.Link, error) {
-			aliases = append(aliases, alias)
-			return nil, errors.New("link alias not found")
+			require.Equal(t, "pod-uid-error/net1", alias)
+			return nil, aliasErr
 		}
-		_, err := natGwTCRedirectTarget(pod, subnet, "macbond0.2000", nil, lookupByAlias)
+		target, err := natGwTCRedirectTarget(pod, subnet, nil, lookupByAlias)
+		require.ErrorIs(t, err, aliasErr)
 		require.ErrorContains(t, err, "failed to locate host veth by alias")
-		require.ErrorContains(t, err, "link alias not found")
-		require.Equal(t, []string{"pod-uid-error/net1"}, aliases)
+		require.Zero(t, target)
+
+		target, err = natGwTCRedirectTarget(pod, subnet, nil, func(alias string) (netlink.Link, error) {
+			require.Equal(t, "pod-uid-error/net1", alias)
+			return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 101}}, nil
+		})
+		require.ErrorContains(t, err, "is not a veth device")
+		require.Zero(t, target)
 	})
 }
 
