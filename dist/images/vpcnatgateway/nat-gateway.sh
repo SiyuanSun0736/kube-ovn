@@ -2679,7 +2679,7 @@ function ha_primary_path_ready() {
 # local veth MAC for ingress, independently of the shared /32's ARP state.
 function stateless_mirror_set() {
     local tbl=kube_ovn_stateless_mirror mode=${1:-} vip=${2:-} backend=${3:-}
-    local proto=${4:-} ext=${5:-} int=${6:-} in_match="" out_match=""
+    local proto=${4:-} ext=${5:-} int=${6:-}
     if (( $# == 0 )); then
         nft_del_safe delete table ip "$tbl"
         return $?
@@ -2691,9 +2691,7 @@ function stateless_mirror_set() {
         dnat:6)
             [[ $proto == tcp || $proto == udp ]] && stateless_port "$ext" && stateless_port "$int" || return 1
             ext=$((10#$ext))
-            int=$((10#$int))
-            in_match="$proto dport $ext"
-            out_match="$proto sport $int" ;;
+            int=$((10#$int)) ;;
         *) return 1 ;;
     esac
     # Legacy setup during the transition still uses the configured on-link gateway.
@@ -2707,18 +2705,27 @@ function stateless_mirror_set() {
         probe_rule="add rule ip $tbl pre iifname \"$EXTERNAL_INTERFACE\" $HA_PROBE_RULE"
         hairpin_rule="add rule ip $tbl pre iifname \"$VPC_INTERFACE\" ip daddr $vip drop"
     fi
-    nft -f - <<NFT
-add table ip $tbl
-delete table ip $tbl
-add table ip $tbl
-add chain ip $tbl pre { type filter hook prerouting priority -251; policy accept; }
-add chain ip $tbl post { type filter hook postrouting priority 98; policy accept; }
-$probe_rule
-$hairpin_rule
-add rule ip $tbl pre iifname "$EXTERNAL_INTERFACE" ip daddr $vip $in_match notrack $(stateless_rewrite d "$backend" "$proto" "$int")
-add rule ip $tbl pre iifname "$VPC_INTERFACE" fib daddr oifname "$EXTERNAL_INTERFACE" ip saddr $backend $out_match notrack
-add rule ip $tbl post iifname "$VPC_INTERFACE" oifname "$EXTERNAL_INTERFACE" ct state untracked ip saddr $backend $out_match $(stateless_rewrite s "$vip" "$proto" "$ext")
-NFT
+    local -a cmds=(
+        "add table ip $tbl"
+        "delete table ip $tbl"
+        "add table ip $tbl"
+        "add chain ip $tbl pre { type filter hook prerouting priority -251; policy accept; }"
+        "add chain ip $tbl post { type filter hook postrouting priority 98; policy accept; }"
+    )
+    if [[ -n $probe_rule ]]; then
+        cmds+=("$probe_rule" "$hairpin_rule")
+    fi
+    if [[ $mode == dnat ]]; then
+        cmds+=("$(stateless_dnat_nft_objects "$tbl")" "$(stateless_dnat_nft_hooks "$tbl" pre post)")
+        stateless_dnat_append_rules cmds "" "$tbl" "$proto" "$vip" "$ext" "$backend:$int" || return 1
+    else
+        cmds+=(
+            "add rule ip $tbl pre iifname \"$EXTERNAL_INTERFACE\" ip daddr $vip notrack $(stateless_rewrite d "$backend")"
+            "add rule ip $tbl pre iifname \"$VPC_INTERFACE\" fib daddr oifname \"$EXTERNAL_INTERFACE\" ip saddr $backend notrack"
+            "add rule ip $tbl post iifname \"$VPC_INTERFACE\" oifname \"$EXTERNAL_INTERFACE\" ct state untracked ip saddr $backend $(stateless_rewrite s "$vip")"
+        )
+    fi
+    nft_transaction "${cmds[@]}"
 }
 
 # Confirm that the primary's current namespace holds both directions of this mapping.
@@ -2745,6 +2752,24 @@ function ha_primary_fip_check() {
     nft -nn list chain ip "$tbl" "sl_fout_$suffix" | grep -Fq "$(stateless_rewrite s "$vip")"
 }
 
+function stateless_dnat_nft_objects() {
+    local tbl=$1
+    cat <<NFT
+add set ip $tbl sl_notrack_tuples { type inet_proto . inet_service . ipv4_addr; }
+add map ip $tbl sl_dnat_in { type inet_proto . inet_service . ipv4_addr : verdict; }
+add map ip $tbl sl_dnat_out { type inet_proto . inet_service . ipv4_addr : verdict; }
+NFT
+}
+
+function stateless_dnat_nft_hooks() {
+    local tbl=$1 pre=$2 post=$3
+    cat <<NFT
+add rule ip $tbl $pre iifname "$EXTERNAL_INTERFACE" meta l4proto . th dport . ip daddr vmap @sl_dnat_in
+add rule ip $tbl $pre iifname "$VPC_INTERFACE" fib daddr oifname "$EXTERNAL_INTERFACE" meta l4proto . th sport . ip saddr @sl_notrack_tuples notrack
+add rule ip $tbl $post iifname "$VPC_INTERFACE" oifname "$EXTERNAL_INTERFACE" ct state untracked meta l4proto . th sport . ip saddr vmap @sl_dnat_out
+NFT
+}
+
 # stateless_init 初始化全局无状态表、Map 容器及基础 Hook 链，开销恒定为 1 对 Hook。
 # - 入向 FIP 查 map 改写目的 IP 并打 notrack，DNAT vmap 分发至子链改写端口与 IP
 # - 出向严格仅对已建立无状态映射（FIP/DNAT）的报文打 notrack，避免破坏有状态 Service/SNAT 回包
@@ -2760,12 +2785,9 @@ add chain ip kube_ovn_stateless_nat postrouting { type filter hook postrouting p
 
 add set ip kube_ovn_stateless_nat sl_ha_probe { type ipv4_addr . ipv4_addr; }
 add set ip kube_ovn_stateless_nat sl_notrack_ips { type ipv4_addr; }
-add set ip kube_ovn_stateless_nat sl_notrack_tuples { type inet_proto . inet_service . ipv4_addr; }
-
 add map ip kube_ovn_stateless_nat sl_fip_dnat { type ipv4_addr : verdict; }
 add map ip kube_ovn_stateless_nat sl_fip_snat { type ipv4_addr : verdict; }
-add map ip kube_ovn_stateless_nat sl_dnat_in  { type inet_proto . inet_service . ipv4_addr : verdict; }
-add map ip kube_ovn_stateless_nat sl_dnat_out { type inet_proto . inet_service . ipv4_addr : verdict; }
+$(stateless_dnat_nft_objects kube_ovn_stateless_nat)
 
 flush chain ip kube_ovn_stateless_nat prerouting
 flush chain ip kube_ovn_stateless_nat forward
@@ -2773,12 +2795,10 @@ flush chain ip kube_ovn_stateless_nat postrouting
 
 add rule ip kube_ovn_stateless_nat prerouting iifname "$EXTERNAL_INTERFACE" icmp type echo-reply ip saddr . ip daddr @sl_ha_probe return
 add rule ip kube_ovn_stateless_nat prerouting iifname "$EXTERNAL_INTERFACE" ip daddr vmap @sl_fip_dnat
-add rule ip kube_ovn_stateless_nat prerouting iifname "$EXTERNAL_INTERFACE" meta l4proto . th dport . ip daddr vmap @sl_dnat_in
 add rule ip kube_ovn_stateless_nat prerouting iifname "$VPC_INTERFACE" fib daddr oifname "$EXTERNAL_INTERFACE" ip saddr @sl_notrack_ips notrack
-add rule ip kube_ovn_stateless_nat prerouting iifname "$VPC_INTERFACE" fib daddr oifname "$EXTERNAL_INTERFACE" meta l4proto . th sport . ip saddr @sl_notrack_tuples notrack
 add rule ip kube_ovn_stateless_nat forward ct state untracked tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
 add rule ip kube_ovn_stateless_nat postrouting iifname "$VPC_INTERFACE" oifname "$EXTERNAL_INTERFACE" ct state untracked ip saddr vmap @sl_fip_snat
-add rule ip kube_ovn_stateless_nat postrouting iifname "$VPC_INTERFACE" oifname "$EXTERNAL_INTERFACE" ct state untracked meta l4proto . th sport . ip saddr vmap @sl_dnat_out
+$(stateless_dnat_nft_hooks kube_ovn_stateless_nat prerouting postrouting)
 NFT
 }
 
@@ -2938,6 +2958,80 @@ function stateless_dnat_collect_chain_tuples() {
     fi
 }
 
+# Append the DNAT mapping to a caller-owned nft transaction. Backends are
+# validated IP:port tuples. Export endpoint names for the Service's cleanup.
+function stateless_dnat_append_rules() {
+    local -n dnat_cmds=$1
+    local ep_chain_var=$2 tbl=$3 protocol=$4 eip=$5 external_port=$6
+    shift 6
+    local in_chain="sl_din_${protocol}_${eip//./_}_${external_port}"
+    local out_chain="sl_dout_${protocol}_${eip//./_}_${external_port}"
+    local item b_ip b_port ep_chain
+
+    if [[ $# -eq 1 ]]; then
+        IFS=':' read -r b_ip b_port <<< "$1"
+        dnat_cmds+=(
+            "add chain ip $tbl $in_chain"
+            "flush chain ip $tbl $in_chain"
+            "add rule ip $tbl $in_chain notrack $(stateless_rewrite d "$b_ip" "$protocol" "$b_port")"
+        )
+    else
+        local -n dnat_ep_chains=$ep_chain_var
+        local maglev_input="" bkhash
+        for item in "$@"; do
+            IFS=':' read -r b_ip b_port <<< "$item"
+            bkhash=$(nft_backend_hash "$b_ip" "$b_port")
+            ep_chain="${in_chain}_ep_${bkhash}"
+            dnat_ep_chains["$ep_chain"]=1
+            dnat_cmds+=(
+                "add chain ip $tbl $ep_chain"
+                "flush chain ip $tbl $ep_chain"
+                "add rule ip $tbl $ep_chain notrack $(stateless_rewrite d "$b_ip" "$protocol" "$b_port")"
+            )
+            maglev_input+="${item} ${ep_chain}"$'\n'
+        done
+        local vmap_entries
+        vmap_entries=$(printf '%s' "$maglev_input" | stateless_maglev_vmap_entries)
+        local hash_seed
+        hash_seed="0x$(echo -n "$in_chain" | md5sum | cut -c1-8)"
+        dnat_cmds+=(
+            "add chain ip $tbl $in_chain"
+            "flush chain ip $tbl $in_chain"
+            "add rule ip $tbl $in_chain jhash ip saddr . ip daddr . meta l4proto . th sport . th dport mod $STATELESS_HASH_SLOTS seed $hash_seed vmap { $vmap_entries }"
+        )
+    fi
+
+    dnat_cmds+=(
+        "add chain ip $tbl $out_chain"
+        "flush chain ip $tbl $out_chain"
+        "add rule ip $tbl $out_chain $(stateless_rewrite s "$eip" "$protocol" "$external_port")"
+        "add element ip $tbl sl_dnat_in { $protocol . $external_port . $eip : jump $in_chain }"
+    )
+    for item in "$@"; do
+        IFS=':' read -r b_ip b_port <<< "$item"
+        dnat_cmds+=(
+            "add element ip $tbl sl_dnat_out { $protocol . $b_port . $b_ip : jump $out_chain }"
+            "add element ip $tbl sl_notrack_tuples { $protocol . $b_port . $b_ip }"
+        )
+    done
+}
+
+function stateless_dnat_sync_hairpin() {
+    local eip=$1 external_port=$2 protocol=$3 prev_count=$4 prev_tuple=$5 count=$6 target_tuple=$7
+    local b_ip b_port
+    # Hairpin 兜底分两路：单后端靠 iptables SHARED_DNAT，多后端靠 table ip kube-ovn；
+    # 曾为单后端或线上状态未知时清理 SHARED_DNAT，稳态多后端跳过 iptables-save。
+    if [[ $count -eq 1 ]]; then
+        if [[ $prev_count -ne 1 || "$prev_tuple" != "$target_tuple" ]]; then
+            (del_dnat "$eip,$external_port,$protocol") || return 1
+        fi
+        IFS=':' read -r b_ip b_port <<< "$target_tuple"
+        (add_dnat "$eip,$external_port,$protocol,$b_ip,$b_port") || return 1
+    elif [[ $prev_count -le 1 ]]; then
+        (del_dnat "$eip,$external_port,$protocol") || return 1
+    fi
+}
+
 # stateless_dnat_add_rule 添加或更新无状态 DNAT 映射规则（支持单后端直通与多后端五元组一致性哈希）。
 # 格式：
 #   单后端：<eip>,<external_port>,<protocol>,<internal_ip>,<internal_port>
@@ -3003,7 +3097,6 @@ function stateless_dnat_add_rule() {
     fi
 
     local in_chain="sl_din_${protocol}_${eip//./_}_${external_port}"
-    local out_chain="sl_dout_${protocol}_${eip//./_}_${external_port}"
 
     # 收集当前线上已编程的旧后端与子链，用于在同一原子事务中精确移除已下线后端
     local prev_in_rules prev_ep_chains="" ep_chain
@@ -3035,52 +3128,7 @@ function stateless_dnat_add_rule() {
 
     local -a cmds=("add table ip kube_ovn_stateless_nat")
 
-    if [[ $count -eq 1 ]]; then
-        IFS=':' read -r b_ip b_port <<< "${backend_list[0]}"
-        cmds+=(
-            "add chain ip kube_ovn_stateless_nat $in_chain"
-            "flush chain ip kube_ovn_stateless_nat $in_chain"
-            "add rule ip kube_ovn_stateless_nat $in_chain notrack $(stateless_rewrite d "$b_ip" "$protocol" "$b_port")"
-        )
-    else
-        local maglev_input="" bkhash
-        for item in "${backend_list[@]}"; do
-            IFS=':' read -r b_ip b_port <<< "$item"
-            bkhash=$(nft_backend_hash "$b_ip" "$b_port")
-            ep_chain="${in_chain}_ep_${bkhash}"
-            wanted_ep_chains["$ep_chain"]=1
-            cmds+=(
-                "add chain ip kube_ovn_stateless_nat $ep_chain"
-                "flush chain ip kube_ovn_stateless_nat $ep_chain"
-                "add rule ip kube_ovn_stateless_nat $ep_chain notrack $(stateless_rewrite d "$b_ip" "$protocol" "$b_port")"
-            )
-            maglev_input+="${item} ${ep_chain}"$'\n'
-        done
-        local vmap_entries
-        vmap_entries=$(printf '%s' "$maglev_input" | stateless_maglev_vmap_entries)
-        local hash_seed
-        hash_seed="0x$(echo -n "$in_chain" | md5sum | cut -c1-8)"
-        cmds+=(
-            "add chain ip kube_ovn_stateless_nat $in_chain"
-            "flush chain ip kube_ovn_stateless_nat $in_chain"
-            "add rule ip kube_ovn_stateless_nat $in_chain jhash ip saddr . ip daddr . meta l4proto . th sport . th dport mod $STATELESS_HASH_SLOTS seed $hash_seed vmap { $vmap_entries }"
-        )
-    fi
-
-    cmds+=(
-        "add chain ip kube_ovn_stateless_nat $out_chain"
-        "flush chain ip kube_ovn_stateless_nat $out_chain"
-        "add rule ip kube_ovn_stateless_nat $out_chain $(stateless_rewrite s "$eip" "$protocol" "$external_port")"
-        "add element ip kube_ovn_stateless_nat sl_dnat_in { $protocol . $external_port . $eip : jump $in_chain }"
-    )
-    for item in "${backend_list[@]}"; do
-        IFS=':' read -r b_ip b_port <<< "$item"
-        cmds+=(
-            "add element ip kube_ovn_stateless_nat sl_dnat_out { $protocol . $b_port . $b_ip : jump $out_chain }"
-            "add element ip kube_ovn_stateless_nat sl_notrack_tuples { $protocol . $b_port . $b_ip }"
-        )
-    done
-
+    stateless_dnat_append_rules cmds wanted_ep_chains kube_ovn_stateless_nat "$protocol" "$eip" "$external_port" "${backend_list[@]}" || return 1
     if ! nft_transaction "${cmds[@]}"; then
         return 1
     fi
@@ -3101,18 +3149,7 @@ function stateless_dnat_add_rule() {
         fi
     done
 
-    # Hairpin 兜底分两路：单后端靠 iptables SHARED_DNAT，多后端靠 table ip kube-ovn；
-    # 在曾为单后端或线上状态未知（prev_tuples <= 1）时清理 SHARED_DNAT，确认稳态多后端时跳过 iptables-save。
-    if [[ $count -eq 1 ]]; then
-        local target_tuple="${backend_list[0]}"
-        if [[ ${#prev_tuples[@]} -ne 1 || "${prev_tuples[0]}" != "$target_tuple" ]]; then
-            (del_dnat "$eip,$external_port,$protocol") || return 1
-        fi
-        IFS=':' read -r b_ip b_port <<< "$target_tuple"
-        (add_dnat "$eip,$external_port,$protocol,$b_ip,$b_port") || return 1
-    elif [[ ${#prev_tuples[@]} -le 1 ]]; then
-        (del_dnat "$eip,$external_port,$protocol") || return 1
-    fi
+    stateless_dnat_sync_hairpin "$eip" "$external_port" "$protocol" "${#prev_tuples[@]}" "${prev_tuples[0]:-}" "$count" "${backend_list[0]}"
 }
 
 function stateless_dnat_add() {

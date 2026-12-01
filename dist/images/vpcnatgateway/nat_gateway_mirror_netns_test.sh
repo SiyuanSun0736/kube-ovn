@@ -96,8 +96,13 @@ for mode in fip dnat; do
         run_gw "$primary" stateless-fip-add "$map"
         check=(stateless-primary-check "${rule[@]}")
     fi
+    primary_dnat=$(ip netns exec "$primary" iptables -t nat -S SHARED_DNAT)
+    mirror_dnat=$(ip netns exec "$mirror" iptables -t nat -S SHARED_DNAT)
     configure "$primary" panet1 2 "${rule[@]}"
     configure "$mirror" pbnet1 3 "${rule[@]}"
+    # HA programming keeps the primary's rollback rule and leaves the mirror's chain empty.
+    [[ $(ip netns exec "$primary" iptables -t nat -S SHARED_DNAT) == "$primary_dnat" ]]
+    [[ $(ip netns exec "$mirror" iptables -t nat -S SHARED_DNAT) == "$mirror_dnat" ]]
     # Each direction crosses a different gateway. Then use the mirror for both directions.
     for path in '2 2' '2 3' '3 2' '3 3'; do
         read -r ingress egress <<< "$path"
