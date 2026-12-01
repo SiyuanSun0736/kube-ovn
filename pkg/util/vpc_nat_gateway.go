@@ -351,8 +351,6 @@ func NatGatewayMemberInstance(gw string, p *corev1.Pod) string {
 
 const NatGatewayDrainAck = "ovn.kubernetes.io/nat_gateway_drain_ack"
 
-const NatGatewayHAInterfaceOnly = "ovn.kubernetes.io/nat_gateway_ha_veth_only"
-
 const NatGatewayServingAck = "ovn.kubernetes.io/nat_gateway_serving_ack"
 
 func NatGatewayServingToken(g *kubeovnv1.VpcNatGateway, p *corev1.Pod, h *kubeovnv1.NatGatewayHAStatus) string {

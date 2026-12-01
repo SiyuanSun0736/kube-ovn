@@ -505,30 +505,32 @@ const (
 // prepareNatHAPodAddressRequest checks the current attachments before allocating
 // addresses and restores the primary LAN request omitted from the shared template.
 func (c *Controller) prepareNatHAPodAddressRequest(pod *core.Pod, networks []*kubeovnNet) (*core.Pod, error) {
-	if pod.Annotations[util.NatGatewayHAInterfaceOnly] != "true" {
-		return pod, nil
-	}
 	gwName := natGwNameFromStatefulSetOwner(pod)
-	if gwName == "" {
+	if gwName == "" || pod.Annotations[util.VpcNatGatewayAnnotation] != gwName {
 		return pod, nil
 	}
 	gw, err := c.vpcNatGatewayLister.Get(gwName)
 	if err != nil {
-		return nil, fmt.Errorf("pod %s/%s: get HA NAT gateway %s: %w", pod.Namespace, pod.Name, gwName, err)
+		return nil, fmt.Errorf("pod %s/%s: get NAT gateway %s: %w", pod.Namespace, pod.Name, gwName, err)
+	}
+	if pod.Namespace != c.natGwNamespace(gw) {
+		return pod, nil
 	}
 
+	ha := gw.Spec.Replicas == 2 || gw.Status.HA != nil
 	wanSubnet := util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)
 	request := pod
 	for _, network := range networks {
 		switch network.Subnet.Name {
 		case wanSubnet:
-			if !network.DisableIPAM {
+			if ha && !network.DisableIPAM {
 				return nil, fmt.Errorf("pod %s/%s gateway %s: WAN provider %s requires disableIPAM", pod.Namespace, pod.Name, gwName, network.ProviderName)
 			}
 		case gw.Spec.Subnet:
-			if network.DisableIPAM {
+			if ha && network.DisableIPAM {
 				return nil, fmt.Errorf("pod %s/%s gateway %s: LAN provider %s requires IPAM", pod.Namespace, pod.Name, gwName, network.ProviderName)
 			}
+			// A Pod recreated from an old HA template may still need this request after scale-down.
 			if lanIP := pod.Annotations[natHAPrimaryIP]; lanIP != "" && pod.Name == util.GenNatGwPodName(gwName) && network.ProviderName == pod.Annotations[natHAPrimaryProvider] {
 				request = pod.DeepCopy()
 				request.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, network.ProviderName)] = lanIP
@@ -546,7 +548,6 @@ func configureHAStatefulSet(sts *apps.StatefulSet, g *ovn.VpcNatGateway, provide
 	}
 	a := sts.Spec.Template.Annotations
 	delete(a, fmt.Sprintf(util.IPAddressAnnotationTemplate, provider))
-	a[util.NatGatewayHAInterfaceOnly] = "true"
 	a[natHAPrimaryProvider] = provider
 	a[natHAPrimaryIP] = g.Spec.LanIP
 	af := g.Spec.Affinity.DeepCopy()

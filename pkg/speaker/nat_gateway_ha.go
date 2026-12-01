@@ -43,15 +43,6 @@ func (c *Controller) localHAMember(g *ovn.VpcNatGateway, e *ovn.IptablesEIP) *co
 	return nil
 }
 
-func (c *Controller) haRedirectTarget(p *core.Pod, e *ovn.IptablesEIP) (TCRedirectTarget, error) {
-	member := p.DeepCopy()
-	if member.Annotations == nil {
-		member.Annotations = map[string]string{}
-	}
-	member.Annotations[util.NatGatewayHAInterfaceOnly] = "true"
-	return c.getNatGwTCRedirectTarget(member, e)
-}
-
 func (c *Controller) patchHAPodAck(p *core.Pod, key, value string) error {
 	if p.Annotations[key] == value {
 		return nil
@@ -79,7 +70,7 @@ func (c *Controller) prepareHAGuards(g *ovn.VpcNatGateway, e *ovn.IptablesEIP) {
 		if err != nil || p.Spec.NodeName != c.config.NodeName || util.NatGatewayMemberInstance(g.Name, p) == "" {
 			continue
 		}
-		target, err := c.haRedirectTarget(p, e)
+		target, err := c.getNatGwTCRedirectTarget(p, e)
 		if err == nil && e.Spec.V4ip != "" {
 			err = checkHAProxyARP(net.ParseIP(e.Spec.V4ip))
 		}
@@ -96,7 +87,7 @@ func (c *Controller) prepareHAGuards(g *ovn.VpcNatGateway, e *ovn.IptablesEIP) {
 }
 
 func (c *Controller) haServingTarget(g *ovn.VpcNatGateway, p *core.Pod, e *ovn.IptablesEIP) (TCRedirectTarget, error) {
-	target, err := c.haRedirectTarget(p, e)
+	target, err := c.getNatGwTCRedirectTarget(p, e)
 	if err != nil {
 		return target, err
 	}
@@ -134,7 +125,7 @@ func (c *Controller) clearPrimaryHAGuards() {
 			continue
 		}
 		e := &ovn.IptablesEIP{Spec: ovn.IptablesEIPSpec{ExternalSubnet: util.GetNatGwExternalNetwork(g.Spec.ExternalSubnets)}}
-		target, err := c.haRedirectTarget(p, e)
+		target, err := c.getNatGwTCRedirectTarget(p, e)
 		if err == nil {
 			err = c.reconcileHARPGuard(p, target.TargetIfindex, false)
 		}

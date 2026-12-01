@@ -40,7 +40,7 @@ func TestHAStatefulSetDoesNotSharePrimaryLAN(t *testing.T) {
 func TestHAGatewayAllocatesOnlyLANAddresses(t *testing.T) {
 	const wanProvider = "wan.default.ovn"
 	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "public"}, Spec: ovn.VpcNatGatewaySpec{
-		Replicas: 2, LanIP: "10.0.0.10", Subnet: "lan", ExternalSubnets: []string{"wan"}, NoDefaultEIP: true,
+		Namespace: "default", Replicas: 2, LanIP: "10.0.0.10", Subnet: "lan", ExternalSubnets: []string{"wan"}, NoDefaultEIP: true,
 	}}
 	lan := &ovn.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "lan"}, Spec: ovn.SubnetSpec{
 		Provider: util.OvnProvider, Protocol: ovn.ProtocolIPv4, CIDRBlock: "10.0.0.0/24", Gateway: "10.0.0.1", Vpc: "tenant", ExcludeIps: []string{"10.0.0.1"},
@@ -119,6 +119,28 @@ func TestHAGatewayAllocatesOnlyLANAddresses(t *testing.T) {
 	for _, address := range ips.Items {
 		require.Equal(t, lan.Name, address.Spec.Subnet)
 	}
+
+	t.Run("scale-down", func(t *testing.T) {
+		gw := g.DeepCopy()
+		gw.Spec.Replicas = 1
+		gw.Status.HA = &ovn.NatGatewayHAStatus{Draining: true}
+		store := fc.fakeInformers.vpcNatGwInformer.Informer().GetStore()
+		require.NoError(t, store.Update(gw))
+
+		pod := pods[0]
+		nets, err := c.getPodKubeovnNets(pod)
+		require.NoError(t, err)
+		nets[0].DisableIPAM = false
+		_, err = c.prepareNatHAPodAddressRequest(pod, nets)
+		require.ErrorContains(t, err, "WAN provider "+wanProvider+" requires disableIPAM")
+
+		gw = gw.DeepCopy()
+		gw.Status.HA = nil
+		require.NoError(t, store.Update(gw))
+		request, err := c.prepareNatHAPodAddressRequest(pod, nets)
+		require.NoError(t, err)
+		require.Equal(t, g.Spec.LanIP, request.Annotations[util.IPAddressAnnotation])
+	})
 }
 
 func TestHAStatefulSetRequiresBFD(t *testing.T) {
