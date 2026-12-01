@@ -68,6 +68,8 @@ func TestHAGatewayAllocatesOnlyLANAddresses(t *testing.T) {
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
+	c.initVpcNatGatewayQueue = newTypedRateLimitingQueue[string]("InitVpcNatGateway", nil)
+	t.Cleanup(c.initVpcNatGatewayQueue.ShutDown)
 	// An accidental WAN allocation fails because only the LAN subnet is in IPAM.
 	c.ipam = newIPAMForTest([]*ovn.Subnet{lan})
 	for ordinal, pod := range pods {
