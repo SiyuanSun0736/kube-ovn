@@ -21,7 +21,7 @@ func haARPFilter(index int) netlink.Filter {
 			LinkIndex: index, Parent: netlink.HANDLE_MIN_INGRESS,
 			Priority: haARPFilterPriority, Handle: 1, Protocol: unix.ETH_P_ARP,
 		},
-		SkipHw: true,
+		// This filter attaches only to a software veth. Leave flower flags at zero.
 		Actions: []netlink.Action{&netlink.GenericAction{ActionAttrs: netlink.ActionAttrs{
 			Action: netlink.TC_ACT_SHOT,
 		}}},
