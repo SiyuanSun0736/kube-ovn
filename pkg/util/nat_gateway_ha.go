@@ -61,6 +61,14 @@ type NATGatewayInventory struct {
 	SNATs []*ovnv1.IptablesSnatRule
 }
 
+// ValidateNATGatewayHAExternalSubnet checks the external underlay required for routed EIPs.
+func ValidateNATGatewayHAExternalSubnet(gateway string, subnet *ovnv1.Subnet) error {
+	if subnet.Spec.Vlan == "" || !strings.HasSuffix(subnet.Spec.Provider, ".ovn") || subnet.Annotations[NadMacvlanMasterAnnotation] != "" {
+		return fmt.Errorf("gateway %s: external subnet %s must use an OVN VLAN without macvlan", gateway, subnet.Name)
+	}
+	return nil
+}
+
 func ValidateNATGatewayHA(g *ovnv1.VpcNatGateway) error {
 	if g.Spec.Replicas < 0 || g.Spec.Replicas > 2 {
 		return fmt.Errorf("gateway %s: replicas must be 1 or 2", g.Name)

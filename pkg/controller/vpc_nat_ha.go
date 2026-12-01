@@ -49,11 +49,8 @@ func (c *Controller) haMapping(g *ovn.VpcNatGateway) (*ovn.IptablesEIP, []string
 	if c.netAttachLister == nil {
 		return nil, nil, fmt.Errorf("gateway %s: NAD informer unavailable", g.Name)
 	}
-	if sub.Spec.Vlan == "" || !strings.HasSuffix(sub.Spec.Provider, ".ovn") {
-		return nil, nil, fmt.Errorf("gateway %s: external subnet %s must use an OVN VLAN", g.Name, sub.Name)
-	}
-	if sub.Annotations[util.NadMacvlanMasterAnnotation] != "" {
-		return nil, nil, fmt.Errorf("gateway %s: external subnet %s is macvlan", g.Name, sub.Name)
+	if err := util.ValidateNATGatewayHAExternalSubnet(g.Name, sub); err != nil {
+		return nil, nil, err
 	}
 	ns, name, err := c.getExternalSubnetNad(g)
 	if err != nil {

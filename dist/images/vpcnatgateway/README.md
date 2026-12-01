@@ -265,6 +265,8 @@ notrack 绕过了 conntrack defrag，UDP 大包分片中除首片外的报文不
 
 升级 CRD、Controller、Webhook、两节点 Speaker 和网关镜像。外部网络使用启用了 `disableIPAM: true` 的 Kube-OVN `.ovn` Underlay veth-pair NAD，IPv4 下一跳取外部 Subnet 的 `spec.gateway`。两节点 Speaker 使用 `--node-route-eip-mode` 和 TC BPF redirect，并各自选择公网 VLAN 上的节点地址作为 BGP 下一跳。上联允许两个节点的业务 EIP 源流量并启用 ECMP。业务 `/32` 只经上联路由交付，应从 OVN 和宿主机的代理 ARP 配置中排除。
 
+部署侧负责配置公网 VLAN、NAD、Speaker 参数、上联下一跳和探测端点，以及 VPC 的 BFD 端口地址。Kube-OVN 按当前 Pod 实例配置和探测数据面，并维护 LAN BFD 会话。扩缩容时由操作员或部署编排读取上联实际 FIB，再回填本次切换的确认 annotation。
+
 ```yaml
 # VpcNatGateway/public-gw
 metadata:

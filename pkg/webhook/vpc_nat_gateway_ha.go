@@ -2,9 +2,7 @@ package webhook
 
 import (
 	"context"
-	"fmt"
 	"slices"
-	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	cli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -57,8 +55,8 @@ func (v *ValidatingHook) validateHAInventory(ctx context.Context, g *ovnv1.VpcNa
 	if err := v.cache.Get(ctx, cli.ObjectKey{Name: util.GetNatGwExternalNetwork(g.Spec.ExternalSubnets)}, &sub); err != nil {
 		return err
 	}
-	if sub.Spec.Vlan == "" || !strings.HasSuffix(sub.Spec.Provider, ".ovn") || sub.Annotations[util.NadMacvlanMasterAnnotation] != "" {
-		return fmt.Errorf("gateway %s: HA requires an OVN external VLAN", g.Name)
+	if err := util.ValidateNATGatewayHAExternalSubnet(g.Name, &sub); err != nil {
+		return err
 	}
 	var i util.NATGatewayInventory
 	{

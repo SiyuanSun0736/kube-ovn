@@ -11,6 +11,34 @@ import (
 	ovn "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
 
+func TestValidateNATGatewayHAExternalSubnet(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		vlan     string
+		provider string
+		macvlan  string
+		valid    bool
+	}{
+		{name: "OVN VLAN", vlan: "public", provider: "wan.default.ovn", valid: true},
+		{name: "no VLAN", provider: "wan.default.ovn"},
+		{name: "non-OVN attachment", vlan: "public", provider: "wan.default"},
+		{name: "macvlan", vlan: "public", provider: "wan.default.ovn", macvlan: "eth1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subnet := &ovn.Subnet{
+				ObjectMeta: metav1.ObjectMeta{Name: "wan", Annotations: map[string]string{NadMacvlanMasterAnnotation: tc.macvlan}},
+				Spec:       ovn.SubnetSpec{Vlan: tc.vlan, Provider: tc.provider},
+			}
+			err := ValidateNATGatewayHAExternalSubnet("gw", subnet)
+			if tc.valid {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "gateway gw: external subnet wan")
+		})
+	}
+}
+
 func TestNATGatewayHAInventory(t *testing.T) {
 	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Annotations: map[string]string{NatGatewayHANeighborMAC: "02:12:34:56:78:90", NatGatewayHAProbeIP: "198.51.100.1"}}, Spec: ovn.VpcNatGatewaySpec{Replicas: 2, DataplaneMode: NatDataplaneModeStatelessNft, NoDefaultEIP: true, ExternalSubnets: []string{"wan"}}}
 	e := &ovn.IptablesEIP{ObjectMeta: metav1.ObjectMeta{Name: "public", Annotations: map[string]string{BgpAnnotation: "true"}}, Spec: ovn.IptablesEIPSpec{NatGwDp: "gw", ExternalSubnet: "wan", V4ip: "198.51.100.3"}}
