@@ -26,8 +26,9 @@ func main() {
 	runtime.LockOSThread()
 
 	funcs := skel.CNIFuncs{
-		Add: cmdAdd,
-		Del: cmdDel,
+		Add:   cmdAdd,
+		Check: cmdCheck,
+		Del:   cmdDel,
 	}
 	about := "CNI kube-ovn plugin " + versions.VERSION
 	skel.PluginMainFuncs(funcs, version.All, about)
@@ -37,6 +38,13 @@ func cmdAdd(args *skel.CmdArgs) error {
 	netConf, cniVersion, err := loadNetConf(args.StdinData)
 	if err != nil {
 		return err
+	}
+	if netConf.RoutedVeth != nil {
+		result, err := routedVethResult(args, netConf, true)
+		if err != nil {
+			return err
+		}
+		return types.PrintResult(result, cniVersion)
 	}
 	podName, err := parseValueFromArgs("K8S_POD_NAME", args.Args)
 	if err != nil {
@@ -172,6 +180,9 @@ func cmdDel(args *skel.CmdArgs) error {
 		return err
 	}
 
+	if netConf.RoutedVeth != nil {
+		return deleteRoutedVeth(args, netConf)
+	}
 	client := request.NewCniServerClient(netConf.ServerSocket)
 	podName, err := parseValueFromArgs("K8S_POD_NAME", args.Args)
 	if err != nil {
@@ -213,6 +224,13 @@ func loadNetConf(bytes []byte) (*netconf.NetConf, string, error) {
 		n.Provider = n.IPAM.Provider
 		n.ServerSocket = n.IPAM.ServerSocket
 		n.Routes = n.IPAM.Routes
+	}
+
+	if n.RoutedVeth != nil {
+		if _, err := n.RoutedPrefix(); err != nil {
+			return nil, "", err
+		}
+		return n, n.CNIVersion, nil
 	}
 
 	if n.ServerSocket == "" {

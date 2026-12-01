@@ -288,9 +288,32 @@ function del_vpc_external_route() {
     # done
 }
 
+# ptp owns net1 and its default route. The EIP label separates public /32s from Service VIPs.
+function routed_eip() {
+    local action=$1 rule addr owned
+    shift
+    for rule in "$@"; do
+        addr=${rule%%/*}
+        if ! stateless_ipv4 "$addr"; then
+            echo "invalid routed IPv4 EIP: $rule" >&2
+            return 1
+        fi
+        owned=$(ip -4 -o addr show dev lo to "$addr/32" label lo:ko-eip) || return 1
+        if [[ "$action" == add && -z "$owned" ]]; then
+            ip -4 addr add "$addr/32" dev lo label lo:ko-eip || return 1
+        elif [[ "$action" == del && -n "$owned" ]]; then
+            ip -4 addr del "$addr/32" dev lo || return 1
+        fi
+    done
+}
+
 function add_eip() {
     # make sure inited
     check_inited
+    if [[ "${NAT_GW_ROUTED_VETH:-}" == true ]]; then
+        routed_eip add "$@"
+        return $?
+    fi
     for rule in $@
     do
         eip=${rule}
@@ -314,6 +337,10 @@ function add_eip() {
 }
 
 function del_eip() {
+    if [[ "${NAT_GW_ROUTED_VETH:-}" == true ]]; then
+        routed_eip del "$@"
+        return $?
+    fi
     # Deletion is idempotent. A restarted gateway may not have initialized its
     # NAT chains yet, in which case the EIP is already absent.
     for rule in "$@"

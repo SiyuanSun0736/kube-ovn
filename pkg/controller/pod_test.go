@@ -2178,3 +2178,45 @@ func TestNatGatewayExternalAttachmentIPAM(t *testing.T) {
 		})
 	}
 }
+
+func TestNatGatewayRoutedVethAttachment(t *testing.T) {
+	lan := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "lan"}, Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider}}
+	wan := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "public"}, Spec: kubeovnv1.SubnetSpec{Provider: "public.default.ovn", Gateway: "203.0.113.65"}}
+	gw := &kubeovnv1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Annotations: map[string]string{util.NatGwRoutedNADAnnotation: "transfer"}},
+		Spec:       kubeovnv1.VpcNatGatewaySpec{Namespace: "default", Subnet: lan.Name, LanIP: "10.0.0.2", ExternalSubnets: []string{wan.Name}},
+	}
+	for _, tc := range []struct {
+		name, config string
+		valid        bool
+	}{
+		{"routed", `{"type":"kube-ovn","routedVeth":{"cidr":"169.254.100.0/30"}}`, true},
+		{"ovs", `{"type":"kube-ovn"}`, false},
+		{"overlapping_range", `{"type":"kube-ovn","routedVeth":{"cidr":"169.254.100.1/30"}}`, false},
+		{"with_ipam", `{"type":"kube-ovn","routedVeth":{"cidr":"169.254.100.0/30"},"ipam":{"type":"host-local"}}`, false},
+		{"missing", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{lan, wan}}
+			if tc.config != "" {
+				opts.NetworkAttachments = []*nadv1.NetworkAttachmentDefinition{{ObjectMeta: metav1.ObjectMeta{Name: "transfer", Namespace: "default"}, Spec: nadv1.NetworkAttachmentDefinitionSpec{Config: tc.config}}}
+			}
+			fc, err := newFakeControllerWithOptions(t, opts)
+			require.NoError(t, err)
+			sts, err := fc.fakeController.genNatGwStatefulSet(gw, nil, 0)
+			if !tc.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			a := sts.Spec.Template.Annotations
+			require.Equal(t, "default/transfer", a[nadv1.NetworkAttachmentAnnot])
+			require.Equal(t, "false", a[fmt.Sprintf(util.DefaultRouteAnnotationTemplate, util.OvnProvider)])
+			require.NotContains(t, a, fmt.Sprintf(util.RoutesAnnotationTemplate, wan.Spec.Provider))
+			require.Equal(t, []corev1.EnvVar{{Name: "NAT_GW_ROUTED_VETH", Value: "true"}}, sts.Spec.Template.Spec.Containers[0].Env)
+			nets, err := fc.fakeController.getPodAttachmentNet(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Annotations: a}})
+			require.NoError(t, err)
+			require.Empty(t, nets)
+		})
+	}
+}

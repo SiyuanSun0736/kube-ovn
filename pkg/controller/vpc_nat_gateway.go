@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/netconf"
 	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -620,7 +621,8 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// Handle StatefulSet update if needed
 	// WARNING: Updating the StatefulSet Pod template triggers NAT GW Pod recreation.
 	// TODO: support hot update of runtime Pod annotations directly via patch
-	if gwChanged || needRestartRecovery {
+	routedNADChanged := oldSts.Spec.Template.Annotations[util.NatGwRoutedNADAnnotation] != newSts.Spec.Template.Annotations[util.NatGwRoutedNADAnnotation]
+	if gwChanged || needRestartRecovery || routedNADChanged {
 		podTemplateChanged := !reflect.DeepEqual(oldSts.Spec.Template, newSts.Spec.Template)
 		klog.Warningf("updating NAT gateway StatefulSet %s/%s: gateway spec changed=%t, restart recovery=%t, container restart count=%d, pod template changed=%t; a changed pod template triggers Pod recreation",
 			newSts.Namespace, newSts.Name, gwChanged, needRestartRecovery, natGwPodContainerRestartCount, podTemplateChanged)
@@ -1498,30 +1500,9 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		return nil, err
 	}
 
-	// Set the default routes to the external network
-	net1Subnet, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets))
+	externalEnv, err := c.natGwExternalEnv(gw, templateAnnotations, eth0SubnetProvider)
 	if err != nil {
-		klog.Error(err)
 		return nil, err
-	}
-
-	routes = routes[0:0]
-	net1V4Gateway, net1V6Gateway := util.SplitStringIP(net1Subnet.Spec.Gateway)
-	if net1V4Gateway != "" {
-		routes = append(routes, request.Route{Destination: "0.0.0.0/0", Gateway: net1V4Gateway})
-	}
-	if net1V6Gateway != "" {
-		routes = append(routes, request.Route{Destination: "::/0", Gateway: net1V6Gateway})
-	}
-	// TODO:// check NAD if has ipam to disable ipam
-	if !gw.Spec.NoDefaultEIP {
-		if err = setPodRoutesAnnotation(templateAnnotations, net1Subnet.Spec.Provider, routes); err != nil {
-			klog.Error(err)
-			return nil, err
-		}
-	} else if !util.IsOvnProvider(net1Subnet.Spec.Provider) {
-		// Legacy macvlan attachments without an IPAM delegate need no kube-ovn allocation.
-		templateAnnotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, net1Subnet.Spec.Provider)] = "true"
 	}
 
 	selectors := util.GenNatGwSelectors(gw.Spec.Selector)
@@ -1561,16 +1542,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 								},
 							},
 							ImagePullPolicy: corev1.PullIfNotPresent,
-							Env: []corev1.EnvVar{
-								{
-									Name:  "GATEWAY_V4",
-									Value: net1V4Gateway,
-								},
-								{
-									Name:  "GATEWAY_V6",
-									Value: net1V6Gateway,
-								},
-							},
+							Env:             externalEnv,
 							SecurityContext: &corev1.SecurityContext{
 								Privileged:               ptr.To(true),
 								AllowPrivilegeEscalation: ptr.To(true),
@@ -1646,9 +1618,63 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	return sts, nil
 }
 
+// natGwExternalEnv selects the owner of the external default route and EIP addresses.
+func (c *Controller) natGwExternalEnv(gw *kubeovnv1.VpcNatGateway, annotations map[string]string, lanProvider string) ([]corev1.EnvVar, error) {
+	delete(annotations, util.NatGwRoutedNADAnnotation)
+	if name := gw.Annotations[util.NatGwRoutedNADAnnotation]; name != "" {
+		ns := c.natGwNamespace(gw)
+		nad, err := c.netAttachLister.NetworkAttachmentDefinitions(ns).Get(name)
+		if err != nil {
+			return nil, fmt.Errorf("gateway %s: get routed NAD %s/%s: %w", gw.Name, ns, name, err)
+		}
+		var config netconf.NetConf
+		if err = json.Unmarshal([]byte(nad.Spec.Config), &config); err == nil {
+			_, err = config.RoutedPrefix()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("gateway %s: routed NAD %s/%s: %w", gw.Name, ns, name, err)
+		}
+		if lanProvider == "" {
+			lanProvider = util.OvnProvider
+		}
+		annotations[fmt.Sprintf(util.DefaultRouteAnnotationTemplate, lanProvider)] = "false"
+		annotations[util.NatGwRoutedNADAnnotation] = name
+		return []corev1.EnvVar{{Name: "NAT_GW_ROUTED_VETH", Value: "true"}}, nil
+	}
+	// Set the default routes to the external network
+	net1Subnet, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets))
+	if err != nil {
+		klog.Error(err)
+		return nil, err
+	}
+
+	var routes []request.Route
+	net1V4Gateway, net1V6Gateway := util.SplitStringIP(net1Subnet.Spec.Gateway)
+	if net1V4Gateway != "" {
+		routes = append(routes, request.Route{Destination: "0.0.0.0/0", Gateway: net1V4Gateway})
+	}
+	if net1V6Gateway != "" {
+		routes = append(routes, request.Route{Destination: "::/0", Gateway: net1V6Gateway})
+	}
+	// TODO:// check NAD if has ipam to disable ipam
+	if !gw.Spec.NoDefaultEIP {
+		if err = setPodRoutesAnnotation(annotations, net1Subnet.Spec.Provider, routes); err != nil {
+			klog.Error(err)
+			return nil, err
+		}
+	} else if !util.IsOvnProvider(net1Subnet.Spec.Provider) {
+		// Legacy macvlan attachments without an IPAM delegate need no kube-ovn allocation.
+		annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, net1Subnet.Spec.Provider)] = "true"
+	}
+	return []corev1.EnvVar{{Name: "GATEWAY_V4", Value: net1V4Gateway}, {Name: "GATEWAY_V6", Value: net1V6Gateway}}, nil
+}
+
 // getExternalSubnetNad returns the namespace and name of the NetworkAttachmentDefinition associated with
 // an external network attached to a NAT gateway
 func (c *Controller) getExternalSubnetNad(gw *kubeovnv1.VpcNatGateway) (string, string, error) {
+	if nad := gw.Annotations[util.NatGwRoutedNADAnnotation]; nad != "" {
+		return c.natGwNamespace(gw), nad, nil
+	}
 	externalNadNamespace := c.config.PodNamespace
 	// GetNatGwExternalNetwork returns the subnet name from ExternalSubnets, or "ovn-vpc-external-network" if empty
 	externalSubnetName := util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)

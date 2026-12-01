@@ -38,6 +38,7 @@ const (
 	// feature (a LoadBalancer Service also carries the eip annotation its ingress IP comes
 	// from). A Service without it is not handled.
 	VpcNatGatewayAnnotation                 = "ovn.kubernetes.io/vpc_nat_gw"
+	NatGwRoutedNADAnnotation                = "ovn.kubernetes.io/nat-gw-routed-nad"
 	VpcNatGatewayInitAnnotation             = "ovn.kubernetes.io/vpc_nat_gw_init"
 	VpcNatGatewayContainerRestartAnnotation = "ovn.kubernetes.io/vpc_nat_gw_container_restarted"
 	VpcNatGatewayActivatedAnnotation        = "ovn.kubernetes.io/vpc_nat_gw_activated"

@@ -31,6 +31,7 @@ import (
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ipam"
+	"github.com/kubeovn/kube-ovn/pkg/netconf"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/request"
@@ -2137,6 +2138,18 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 		// allocate kubeovn network
 		var providerName string
 		if util.IsOvnNetwork(netCfg) {
+			if netCfg.Conf.Type == util.CniTypeName {
+				var conf netconf.NetConf
+				if err := json.Unmarshal(data, &conf); err != nil {
+					return nil, fmt.Errorf("parse NAD %s/%s: %w", attach.Namespace, attach.Name, err)
+				}
+				if conf.RoutedVeth != nil {
+					if _, err := conf.RoutedPrefix(); err != nil {
+						return nil, fmt.Errorf("routed NAD %s/%s: %w", attach.Namespace, attach.Name, err)
+					}
+					continue // CNI owns both ends. No logical switch port or OVN IPAM allocation.
+				}
+			}
 			disableIPAM, err := attachmentIPAMDisabled(data, netCfg)
 			if err != nil {
 				klog.Errorf("invalid disableIPAM in net-attach-def %s/%s for pod %s/%s: %v", attach.Namespace, attach.Name, pod.Namespace, pod.Name, err)
