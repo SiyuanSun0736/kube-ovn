@@ -2557,6 +2557,10 @@ func (c *Controller) patchIptableInfo(name, natType, patchPayload string) error 
 
 // validateDnatRule validates IptablesDnatRule fields to prevent malformed iptables commands.
 func (c *Controller) validateDnatRule(dnat *kubeovnv1.IptablesDnatRule) error {
+	if err := c.checkHARule(dnat.Spec.EIP, dnat.Labels[util.VpcNatGatewayNameLabel]); err != nil {
+		return err
+	}
+
 	var err error
 	// A rule addresses at least one VIP: a public one through an EIP (bound on the external
 	// interface) and/or the internal ClusterIP (held on lo). A Service handled by the nftable LB
@@ -2650,6 +2654,10 @@ func (c *Controller) validateDnatRule(dnat *kubeovnv1.IptablesDnatRule) error {
 
 // validateFipRule validates IptablesFIPRule fields to prevent malformed iptables commands.
 func (c *Controller) validateFipRule(fip *kubeovnv1.IptablesFIPRule) error {
+	if err := c.checkHARule(fip.Spec.EIP, fip.Labels[util.VpcNatGatewayNameLabel]); err != nil {
+		return err
+	}
+
 	var err error
 	if fip.Spec.EIP == "" {
 		err = fmt.Errorf("%s: eip cannot be empty", fip.Name)
@@ -2697,6 +2705,10 @@ func (c *Controller) validateFipRule(fip *kubeovnv1.IptablesFIPRule) error {
 
 // validateSnatRule validates IptablesSnatRule fields to prevent malformed iptables commands.
 func (c *Controller) validateSnatRule(snat *kubeovnv1.IptablesSnatRule) error {
+	if err := c.checkHARule(snat.Spec.EIP, snat.Labels[util.VpcNatGatewayNameLabel]); err != nil {
+		return err
+	}
+
 	var err error
 	if snat.Spec.EIP == "" {
 		err = fmt.Errorf("%s: eip cannot be empty", snat.Name)

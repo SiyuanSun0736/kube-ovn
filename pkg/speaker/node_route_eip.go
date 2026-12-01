@@ -41,6 +41,8 @@ import (
 	"net"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -62,6 +64,36 @@ func (c *Controller) initNodeRouteEIPMode() {
 		)
 	}
 
+	wake := func(obj any) {
+		if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+			obj = t.Obj
+		}
+		var name string
+		switch o := obj.(type) {
+		case *corev1.Pod:
+			name = o.Labels[util.VpcNatGatewayNameLabel]
+		case *kubeovnv1.VpcNatGateway:
+			name = o.Name
+		}
+		if name == "" {
+			return
+		}
+		list, err := c.eipLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("list EIPs for gateway %s: %v", name, err)
+			return
+		}
+		for _, e := range list {
+			if e.Spec.NatGwDp == name {
+				c.eipQueue.Add(e.Name)
+			}
+		}
+	}
+	handlers := cache.ResourceEventHandlerFuncs{AddFunc: wake, DeleteFunc: wake, UpdateFunc: func(oldObj, newObj any) { wake(oldObj); wake(newObj) }}
+	_, _ = c.kubeovnInformerFactory.Kubeovn().V1().VpcNatGateways().Informer().AddEventHandler(handlers)
+	if c.gwPodsInformerFactory != nil {
+		_, _ = c.gwPodsInformerFactory.Core().V1().Pods().Informer().AddEventHandler(handlers)
+	}
 	// Register EIP event handlers for node route mode
 	eipInformer := c.kubeovnInformerFactory.Kubeovn().V1().IptablesEIPs().Informer()
 	_, _ = eipInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -101,7 +133,7 @@ func (c *Controller) enqueueUpdateNodeRouteEIP(_, newObj any) {
 	}
 
 	// Skip EIPs that are being deleted
-	if eip.DeletionTimestamp != nil {
+	if eip.DeletionTimestamp != nil && c.haGateway(eip) == nil {
 		return
 	}
 
@@ -199,6 +231,8 @@ func (c *Controller) processNextNodeRouteEIPItem() bool {
 // It checks if the associated vpc-nat-gw pod runs on the local node and
 // announces the EIP via BGP if so, or withdraws it if conditions are not met.
 func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
+	c.eipRoutingMu.Lock()
+	defer c.eipRoutingMu.Unlock()
 	klog.V(3).Infof("handling add/update iptables-eip %s in node route mode", eipName)
 
 	eip, err := c.eipLister.Get(eipName)
@@ -208,6 +242,9 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 		return nil
 	}
 
+	if g := c.haGateway(eip); g != nil {
+		return c.reconcileLocalHAEIP(g, eip)
+	}
 	// Skip non-ready EIPs - they will be processed when they become ready
 	// Periodic reconcile (syncNodeRouteEIPs) will clean up any stale routes
 	if !eip.Status.Ready {
@@ -363,6 +400,9 @@ func (c *Controller) resolveEipRedirectTarget(eip *kubeovnv1.IptablesEIP) (*TCRe
 // merged into the expected set so that node-route-eip mode and Service VIP announcements
 // can operate concurrently on the same speaker instance.
 func (c *Controller) syncNodeRouteEIPs() error {
+	c.eipRoutingMu.Lock()
+	defer c.eipRoutingMu.Unlock()
+	var haPrefixes []string
 	expectedPrefixes := make(prefixMap)
 	expectedEipTargets := make(map[string]TCRedirectTarget)
 	var retainedEIPs []string
@@ -381,6 +421,19 @@ func (c *Controller) syncNodeRouteEIPs() error {
 	eipResolutionCache := make(map[string]eipTargetResolution)
 
 	for _, eip := range eips {
+		if g := c.haGateway(eip); g != nil {
+			p := c.localHAMember(g, eip)
+			if p != nil {
+				target, err := c.haRedirectTarget(p, eip)
+				if err != nil {
+					klog.Errorf("resolve HA EIP %s gateway %s pod %s: %v", eip.Name, g.Name, p.Name, err)
+				} else if validTCRedirectTarget(target) {
+					expectedEipTargets[eip.Spec.V4ip] = target
+					haPrefixes = append(haPrefixes, eip.Spec.V4ip)
+				}
+			}
+			continue
+		}
 		// Only process ready EIPs with BGP annotation
 		if eip.Annotations[util.BgpAnnotation] != "true" || !eip.Status.Ready {
 			continue
@@ -429,6 +482,10 @@ func (c *Controller) syncNodeRouteEIPs() error {
 			// TC eBPF 挂载或同步失败时不应撤销 BGP 路由；降级回退到宿主机内核协议栈以优先保障服务连续性
 			klog.Errorf("failed to sync EIP redirection targets, falling back to kernel datapath: %v", err)
 			redirectErrors = append(redirectErrors, err)
+		} else {
+			for _, ip := range haPrefixes {
+				addExpectedPrefix(ip, expectedPrefixes)
+			}
 		}
 	}
 

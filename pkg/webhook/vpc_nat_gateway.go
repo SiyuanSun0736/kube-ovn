@@ -475,6 +475,14 @@ func (v *ValidatingHook) iptablesFipUpdateHook(ctx context.Context, req admissio
 }
 
 func (v *ValidatingHook) ValidateVpcNatGW(ctx context.Context, gw *ovnv1.VpcNatGateway) error {
+	if err := util.ValidateNATGatewayHA(gw); err != nil {
+		return err
+	}
+	if gw.Spec.Replicas == 2 {
+		if err := v.validateHAInventory(ctx, gw, nil); err != nil {
+			return err
+		}
+	}
 	prefix, err := v.getNatGwNamePrefix(ctx)
 	if err != nil {
 		return err
@@ -598,6 +606,10 @@ func (v *ValidatingHook) ValidateVpcNatGatewayConfig(ctx context.Context) error 
 }
 
 func (v *ValidatingHook) ValidateIptablesEIP(ctx context.Context, eip *ovnv1.IptablesEIP) error {
+	if err := v.validateHAObject(ctx, eip); err != nil {
+		return err
+	}
+
 	if eip.Spec.NatGwDp == "" {
 		return errors.New("parameter \"natGwDp\" cannot be empty")
 	}
@@ -660,6 +672,10 @@ func validateIptablesDnatProtocol(protocol string) error {
 }
 
 func (v *ValidatingHook) ValidateIptablesDnat(ctx context.Context, dnat *ovnv1.IptablesDnatRule) error {
+	if err := v.validateHAObject(ctx, dnat); err != nil {
+		return err
+	}
+
 	// A rule addresses at least one VIP. An EIP is the public one (allocated by the EIP and bound
 	// on the external interface), a ClusterIP is the internal one (held on lo). A Service handled
 	// by the nftable LB service feature carries both on one rule, its ingress IP and its ClusterIP
@@ -844,6 +860,10 @@ func (v *ValidatingHook) validateNftableLbOwnerLabels(req admission.Request, old
 }
 
 func (v *ValidatingHook) ValidateIptablesSnat(ctx context.Context, snat *ovnv1.IptablesSnatRule) error {
+	if err := v.validateHAObject(ctx, snat); err != nil {
+		return err
+	}
+
 	if snat.Spec.EIP == "" {
 		return errors.New("parameter \"eip\" cannot be empty")
 	}
@@ -861,6 +881,10 @@ func (v *ValidatingHook) ValidateIptablesSnat(ctx context.Context, snat *ovnv1.I
 }
 
 func (v *ValidatingHook) ValidateIptablesFip(ctx context.Context, fip *ovnv1.IptablesFIPRule) error {
+	if err := v.validateHAObject(ctx, fip); err != nil {
+		return err
+	}
+
 	if fip.Spec.EIP == "" {
 		err := errors.New("parameter \"eip\" cannot be empty")
 		return err

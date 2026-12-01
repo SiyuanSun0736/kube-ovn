@@ -65,6 +65,7 @@ type Controller struct {
 	tcCleanupPending bool
 
 	// gwTargetCache 缓存每个网关 Pod UID 对应的 TC 重定向目标，只要网关 Pod 未重建，即完全免去系统调用与重复计算
+	eipRoutingMu    sync.Mutex // serialize event and full TC/BGP reconciliation across drain acknowledgements
 	gwTargetCacheMu sync.RWMutex
 	gwTargetCache   map[string]gwTargetCacheEntry
 
@@ -216,6 +217,9 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 
 	cacheSyncs := []cache.InformerSynced{c.podsSynced, c.subnetSynced, c.servicesSynced, c.eipSynced}
 	cacheSyncs = append(cacheSyncs, c.nodesSynced)
+	if c.config.NodeRouteEIPMode {
+		cacheSyncs = append(cacheSyncs, c.natgatewaySynced)
+	}
 	if c.gwPodsSynced != nil {
 		cacheSyncs = append(cacheSyncs, c.gwPodsSynced)
 	}

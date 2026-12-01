@@ -319,3 +319,42 @@ func GenMacvlanIfaceName(master string) (string, error) {
 	h.Write([]byte(master))
 	return fmt.Sprintf("%s%08x", MacvlanLinkPrefix, h.Sum32()), nil
 }
+
+// NatGatewayInstance identifies a specific running NAT container, not just its Pod.
+func NatGatewayInstance(p *corev1.Pod) string {
+	if p.UID != "" {
+		for _, s := range p.Status.ContainerStatuses {
+			if s.Name == "vpc-nat-gw" && s.ContainerID != "" && s.State.Running != nil {
+				return string(p.UID) + "/" + s.ContainerID
+			}
+		}
+	}
+	return ""
+}
+
+// NatGatewayMemberInstance only accepts a ready member of the expected StatefulSet.
+func NatGatewayMemberInstance(gw string, p *corev1.Pod) string {
+	if p == nil || p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning || p.Spec.NodeName == "" {
+		return ""
+	}
+	owner := metav1.GetControllerOf(p)
+	if owner == nil || owner.Kind != "StatefulSet" || owner.APIVersion != "apps/v1" || owner.Name != GenNatGwName(gw) {
+		return ""
+	}
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+			return NatGatewayInstance(p)
+		}
+	}
+	return ""
+}
+
+const NatGatewayDrainAck = "ovn.kubernetes.io/nat_gateway_drain_ack"
+
+const NatGatewayHAInterfaceOnly = "ovn.kubernetes.io/nat_gateway_ha_veth_only"
+
+const NatGatewayServingAck = "ovn.kubernetes.io/nat_gateway_serving_ack"
+
+func NatGatewayServingToken(g *kubeovnv1.VpcNatGateway, p *corev1.Pod, h *kubeovnv1.NatGatewayHAStatus) string {
+	return fmt.Sprintf("%s/%d/%s/%s/%s", g.UID, g.Generation, NatGatewayInstance(p), h.EIPUID, h.Mapping)
+}

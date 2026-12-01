@@ -2252,6 +2252,13 @@ func (c *Controller) validatePodIP(podName, subnetName, ipv4, ipv6 string) (bool
 }
 
 func (c *Controller) acquireAddress(pod *v1.Pod, podNet *kubeovnNet) (string, string, string, *kubeovnv1.Subnet, error) {
+	// The shared HA template must not request the primary LAN IP for ordinal one.
+	// Apply the primary-only request on a private copy; existing StatefulSet IPAM
+	// identity handles allocation/reuse of the secondary's address.
+	if gw := natGwNameFromStatefulSetOwner(pod); gw != "" && pod.Name == util.GenNatGwPodName(gw) && pod.Annotations[natHAPrimaryProvider] == podNet.ProviderName && pod.Annotations[natHAPrimaryIP] != "" {
+		pod = pod.DeepCopy()
+		pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] = pod.Annotations[natHAPrimaryIP]
+	}
 	if podNet.DisableIPAM {
 		if podNet.IPRequest != "" || pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] != "" {
 			return "", "", "", nil, fmt.Errorf("pod %s/%s requests an IP on provider %s with disableIPAM", pod.Namespace, pod.Name, podNet.ProviderName)

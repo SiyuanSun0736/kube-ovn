@@ -404,6 +404,13 @@ func ValidateCidrConflict(subnet kubeovnv1.Subnet, subnetList []kubeovnv1.Subnet
 	return nil
 }
 
+func ValidateStatelessPolicyRoute(r *kubeovnv1.PolicyRoute) error {
+	if r.Action != kubeovnv1.PolicyRouteActionReroute || r.NextHopIP != "" {
+		return errors.New("statelessEIP requires reroute without nextHopIP")
+	}
+	return nil
+}
+
 func ValidateVpc(vpc *kubeovnv1.Vpc) error {
 	for _, item := range vpc.Spec.StaticRoutes {
 		if item.Policy != "" && item.Policy != kubeovnv1.PolicyDst && item.Policy != kubeovnv1.PolicySrc {
@@ -425,6 +432,12 @@ func ValidateVpc(vpc *kubeovnv1.Vpc) error {
 	}
 
 	for _, item := range vpc.Spec.PolicyRoutes {
+		if item.StatelessEIP != "" {
+			if err := ValidateStatelessPolicyRoute(item); err != nil {
+				return err
+			}
+			continue
+		}
 		if item.Action != kubeovnv1.PolicyRouteActionReroute &&
 			item.Action != kubeovnv1.PolicyRouteActionAllow &&
 			item.Action != kubeovnv1.PolicyRouteActionDrop {

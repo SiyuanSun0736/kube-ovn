@@ -215,6 +215,9 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(key) }()
 	klog.Infof("handle add iptables eip %s", key)
 
+	if err := c.checkHARule("", cachedEip.Spec.NatGwDp); err != nil {
+		return err
+	}
 	if cachedEip.Status.Ready && cachedEip.Status.IP != "" {
 		if cachedEip.Spec.QoSPolicy == "" {
 			return nil
@@ -650,6 +653,9 @@ func (c *Controller) natGwDataPlaneGone(dp string) (bool, error) {
 		return false, err
 	}
 	for _, pod := range pods {
+		if (gw.Spec.Replicas == 2 || gw.Status.HA != nil) && pod.Name != util.GenNatGwPodName(dp) {
+			continue
+		}
 		if pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil {
 			return false, nil
 		}

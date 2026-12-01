@@ -593,6 +593,13 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 		}
 		needToCreate, oldSts = true, nil
 	}
+	canUpdate, err := c.reconcileNatHAMembers(gw, oldSts)
+	if err != nil {
+		return err
+	}
+	if !canUpdate {
+		return nil
+	}
 	gwChanged := isVpcNatGwChanged(gw)
 	needPatchStatus := gwChanged
 
@@ -620,7 +627,8 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// Handle StatefulSet update if needed
 	// WARNING: Updating the StatefulSet Pod template triggers NAT GW Pod recreation.
 	// TODO: support hot update of runtime Pod annotations directly via patch
-	if gwChanged || needRestartRecovery {
+	if gwChanged || (needRestartRecovery && gw.Spec.Replicas != 2) || ptr.Deref(oldSts.Spec.Replicas, int32(1)) != *newSts.Spec.Replicas || natGwBFDSidecarChanged(oldSts, newSts) {
+		newSts.ResourceVersion = oldSts.ResourceVersion
 		podTemplateChanged := !reflect.DeepEqual(oldSts.Spec.Template, newSts.Spec.Template)
 		klog.Warningf("updating NAT gateway StatefulSet %s/%s: gateway spec changed=%t, restart recovery=%t, container restart count=%d, pod template changed=%t; a changed pod template triggers Pod recreation",
 			newSts.Namespace, newSts.Name, gwChanged, needRestartRecovery, natGwPodContainerRestartCount, podTemplateChanged)
@@ -715,6 +723,51 @@ func (c *Controller) rejectStaleVpcNatGwQoSGeneration(gw *kubeovnv1.VpcNatGatewa
 	return nil
 }
 
+func (c *Controller) natGatewayInterfaces(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod) ([]string, error) {
+	var interfaces []string
+	if c.config.EnableNonPrimaryCNI {
+		// extract external nad interface name
+		externalNadNs, externalNadName, nadErr := c.getExternalSubnetNad(gw)
+		if nadErr != nil {
+			klog.Errorf("failed to get external subnet NAD for gateway %s: %v", gw.Name, nadErr)
+			return nil, nadErr
+		}
+		networkStatusAnnotations := pod.Annotations[nadv1.NetworkStatusAnnot]
+		externalNadFullName := fmt.Sprintf("%s/%s", externalNadNs, externalNadName)
+		externalNadIfName, err := util.GetNadInterfaceFromNetworkStatusAnnotation(networkStatusAnnotations, externalNadFullName)
+		if err != nil {
+			klog.Errorf("failed to extract external nad interface name from runtime Pod annotation network-status, %v", err)
+			return nil, err
+		}
+		// extract vpc nad interface name
+		providers, err := c.getPodProviders(pod)
+		if err != nil || len(providers) == 0 {
+			klog.Errorf("failed to get providers for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+			return nil, fmt.Errorf("failed to get providers for pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+		// if more than one provider exists, use the first one
+		provider := providers[0]
+		providerParts := strings.Split(provider, ".")
+		if len(providerParts) < 2 {
+			klog.Errorf("failed to format provider %s for pod %s/%s", provider, pod.Namespace, pod.Name)
+			return nil, fmt.Errorf("failed to format provider %s parts for pod %s/%s", provider, pod.Namespace, pod.Name)
+		}
+		vpcNadName, vpcNadNamespace := providerParts[0], providerParts[1]
+		vpcNadFullName := fmt.Sprintf("%s/%s", vpcNadNamespace, vpcNadName)
+		vpcNadIfName, err := util.GetNadInterfaceFromNetworkStatusAnnotation(networkStatusAnnotations, vpcNadFullName)
+		if err != nil {
+			klog.Errorf("failed to extract internal nad interface name from runtime Pod annotation network-status, %v", err)
+			return nil, err
+		}
+
+		klog.Infof("nat gw pod %s/%s internal nad interface %s, external nad interface %s", pod.Namespace, pod.Name, vpcNadIfName, externalNadIfName)
+		interfaces = []string{
+			strings.Join([]string{vpcNadIfName, externalNadIfName}, ","),
+		}
+	}
+	return interfaces, nil
+}
+
 func (c *Controller) handleInitVpcNatGw(key string) error {
 	gw, err := c.vpcNatGatewayLister.Get(key)
 	if err != nil {
@@ -760,53 +813,14 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 		return err
 	}
 
-	if _, hasInit := pod.Annotations[util.VpcNatGatewayInitAnnotation]; hasInit {
+	if _, hasInit := pod.Annotations[util.VpcNatGatewayInitAnnotation]; hasInit && !haPrimaryNeedsInit(gw, pod) {
 		return nil
 	}
 	natGwCreatedAT = pod.CreationTimestamp.Format("2006-01-02T15:04:05")
 	klog.V(3).Infof("nat gw pod '%s' inited at %s", key, natGwCreatedAT)
-	// During initialization, when KubeOVN is running on non primary cni mode, we need to ensure the NAT gateway interfaces
-	// are properly configured. We extract the interfaces from the runtime Pod annotations (network-status).
-	var interfaces []string
-	if c.config.EnableNonPrimaryCNI {
-		// extract external nad interface name
-		externalNadNs, externalNadName, nadErr := c.getExternalSubnetNad(gw)
-		if nadErr != nil {
-			klog.Errorf("failed to get external subnet NAD for gateway %s: %v", gw.Name, nadErr)
-			return nadErr
-		}
-		networkStatusAnnotations := pod.Annotations[nadv1.NetworkStatusAnnot]
-		externalNadFullName := fmt.Sprintf("%s/%s", externalNadNs, externalNadName)
-		externalNadIfName, err := util.GetNadInterfaceFromNetworkStatusAnnotation(networkStatusAnnotations, externalNadFullName)
-		if err != nil {
-			klog.Errorf("failed to extract external nad interface name from runtime Pod annotation network-status, %v", err)
-			return err
-		}
-		// extract vpc nad interface name
-		providers, err := c.getPodProviders(pod)
-		if err != nil || len(providers) == 0 {
-			klog.Errorf("failed to get providers for pod %s/%s: %v", pod.Namespace, pod.Name, err)
-			return fmt.Errorf("failed to get providers for pod %s/%s: %w", pod.Namespace, pod.Name, err)
-		}
-		// if more than one provider exists, use the first one
-		provider := providers[0]
-		providerParts := strings.Split(provider, ".")
-		if len(providerParts) < 2 {
-			klog.Errorf("failed to format provider %s for pod %s/%s", provider, pod.Namespace, pod.Name)
-			return fmt.Errorf("failed to format provider %s parts for pod %s/%s", provider, pod.Namespace, pod.Name)
-		}
-		vpcNadName, vpcNadNamespace := providerParts[0], providerParts[1]
-		vpcNadFullName := fmt.Sprintf("%s/%s", vpcNadNamespace, vpcNadName)
-		vpcNadIfName, err := util.GetNadInterfaceFromNetworkStatusAnnotation(networkStatusAnnotations, vpcNadFullName)
-		if err != nil {
-			klog.Errorf("failed to extract internal nad interface name from runtime Pod annotation network-status, %v", err)
-			return err
-		}
-
-		klog.Infof("nat gw pod %s/%s internal nad interface %s, external nad interface %s", pod.Namespace, pod.Name, vpcNadIfName, externalNadIfName)
-		interfaces = []string{
-			strings.Join([]string{vpcNadIfName, externalNadIfName}, ","),
-		}
+	interfaces, err := c.natGatewayInterfaces(gw, pod)
+	if err != nil {
+		return err
 	}
 	// Routed through execNatGwRulesInPods like the hairpin command below, so the whole init path
 	// goes through the one exec seam the tests stub.
@@ -876,6 +890,9 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 	c.updateVpcEipQueue.Add(key)
 
 	patch := util.KVPatch{util.VpcNatGatewayInitAnnotation: "true"}
+	if gw.Spec.Replicas == 2 || gw.Status.HA != nil {
+		patch[natHAInitializedInstance] = util.NatGatewayInstance(pod)
+	}
 	if err = util.PatchAnnotations(c.config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name, patch); err != nil {
 		err := fmt.Errorf("failed to patch pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		klog.Error(err)
@@ -894,9 +911,8 @@ func (c *Controller) handleUpdateVpcFloatingIP(natGwKey string) error {
 	klog.Infof("handle update vpc fip %s", natGwKey)
 
 	// refresh exist fips
-	if err := c.initCreateAt(natGwKey); err != nil {
-		err = fmt.Errorf("failed to init nat gw pod '%s' create at, %w", natGwKey, err)
-		klog.Error(err)
+	token, err := c.natGatewayReplayToken(natGwKey)
+	if err != nil {
 		return err
 	}
 
@@ -908,9 +924,9 @@ func (c *Controller) handleUpdateVpcFloatingIP(natGwKey string) error {
 	}
 
 	for _, fip := range fips {
-		if fip.Status.Redo != natGwCreatedAT {
+		if fip.Status.Redo != token {
 			klog.V(3).Infof("redo fip %s", fip.Name)
-			if err = c.redoFip(fip.Name, natGwCreatedAT, false); err != nil {
+			if err = c.redoFip(fip.Name, token, false); err != nil {
 				klog.Errorf("failed to update eip '%s' to re-apply, %v", fip.Spec.EIP, err)
 				return err
 			}
@@ -929,9 +945,8 @@ func (c *Controller) handleUpdateVpcEip(natGwKey string) error {
 	klog.Infof("handle update vpc eip %s", natGwKey)
 
 	// refresh exist fips
-	if err := c.initCreateAt(natGwKey); err != nil {
-		err = fmt.Errorf("failed to init nat gw pod '%s' create at, %w", natGwKey, err)
-		klog.Error(err)
+	token, err := c.natGatewayReplayToken(natGwKey)
+	if err != nil {
 		return err
 	}
 	eips, err := c.iptablesEipsLister.List(labels.Everything())
@@ -941,9 +956,9 @@ func (c *Controller) handleUpdateVpcEip(natGwKey string) error {
 		return err
 	}
 	for _, eip := range eips {
-		if eip.Spec.NatGwDp == natGwKey && eip.Status.Redo != natGwCreatedAT {
+		if eip.Spec.NatGwDp == natGwKey && eip.Status.Redo != token {
 			klog.V(3).Infof("redo eip %s", eip.Name)
-			if err = c.patchEipStatus(eip.Name, "", natGwCreatedAT, "", false); err != nil {
+			if err = c.patchEipStatus(eip.Name, "", token, "", false); err != nil {
 				klog.Errorf("failed to update eip '%s' to re-apply, %v", eip.Name, err)
 				return err
 			}
@@ -996,9 +1011,8 @@ func (c *Controller) handleUpdateVpcDnat(natGwKey string) error {
 	klog.Infof("handle update vpc dnat %s", natGwKey)
 
 	// refresh exist dnats
-	if err := c.initCreateAt(natGwKey); err != nil {
-		err = fmt.Errorf("failed to init nat gw pod '%s' create at, %w", natGwKey, err)
-		klog.Error(err)
+	token, err := c.natGatewayReplayToken(natGwKey)
+	if err != nil {
 		return err
 	}
 
@@ -1014,9 +1028,9 @@ func (c *Controller) handleUpdateVpcDnat(natGwKey string) error {
 		if dnat.Spec.Type == kubeovnv1.DnatRuleTypeShare {
 			continue
 		}
-		if dnat.Status.Redo != natGwCreatedAT {
+		if dnat.Status.Redo != token {
 			klog.V(3).Infof("redo dnat %s", dnat.Name)
-			if err = c.redoDnat(dnat.Name, natGwCreatedAT, false); err != nil {
+			if err = c.redoDnat(dnat.Name, token, false); err != nil {
 				err := fmt.Errorf("failed to update dnat '%s' to redo, %w", dnat.Name, err)
 				klog.Error(err)
 				return err
@@ -1386,6 +1400,22 @@ func (c *Controller) GetSubnetProvider(subnetName string) (string, error) {
 	return subnet.Spec.Provider, nil
 }
 
+func natGwBFDSidecarChanged(oldSts, newSts *v1.StatefulSet) bool {
+	find := func(sts *v1.StatefulSet) string {
+		for _, container := range sts.Spec.Template.Spec.Containers {
+			if container.Name == "bfdd" {
+				for _, e := range container.Env {
+					if e.Name == "BFD_PEER_IPS" {
+						return e.Value
+					}
+				}
+			}
+		}
+		return ""
+	}
+	return find(oldSts) != find(newSts)
+}
+
 func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1.StatefulSet, natGwPodContainerRestartCount int32) (*v1.StatefulSet, error) {
 	externalNadNamespace, externalNadName, err := c.getExternalSubnetNad(gw)
 	if err != nil {
@@ -1446,10 +1476,24 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		return nil, err
 	}
 
+	var bfdPeer string
+	if gw.Spec.LanBFD {
+		vpc, err := c.vpcsLister.Get(gw.Spec.Vpc)
+		if err != nil {
+			return nil, err
+		}
+		bfdPeer = natGatewayBFDPeer(vpc)
+		if bfdPeer == "" || eth0V4Gateway == "" {
+			return nil, fmt.Errorf("gateway %s LAN BFD requires a ready IPv4 VPC bfdPort and LAN gateway", gw.Name)
+		}
+	}
 	// Add routes to join the services (is this still needed?)
 	// It seems like the script inside the NAT GW already does that
 	v4ClusterIPRange, v6ClusterIPRange := util.SplitStringIP(c.config.ServiceClusterIPRange)
 	routes := make([]request.Route, 0, 2)
+	if bfdPeer != "" {
+		routes = append(routes, request.Route{Destination: bfdPeer + "/32", Gateway: eth0V4Gateway})
+	}
 	if eth0V4Gateway != "" && v4ClusterIPRange != "" {
 		routes = append(routes, request.Route{Destination: v4ClusterIPRange, Gateway: eth0V4Gateway})
 	}
@@ -1588,6 +1632,21 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		},
 	}
 
+	if bfdPeer != "" {
+		bfdd := vpcEgressGatewayContainerBFDD(c.config.Image, bfdPeer, 1000, 1000, 3)
+		bfdd.VolumeMounts = nil
+		provider := eth0SubnetProvider
+		if provider == "" {
+			provider = util.OvnProvider
+		}
+		bfdd.Env[0].ValueFrom.FieldRef.FieldPath = fmt.Sprintf("metadata.annotations['%s']", fmt.Sprintf(util.IPAddressAnnotationTemplate, provider))
+		sts.Spec.Template.Spec.Containers = append(sts.Spec.Template.Spec.Containers, bfdd)
+	}
+	if gw.Spec.Replicas == 2 {
+		configureHAStatefulSet(sts, gw, eth0SubnetProvider)
+	} else if oldSts != nil && ptr.Deref(oldSts.Spec.Replicas, int32(1)) == 2 {
+		sts.Spec.UpdateStrategy = v1.StatefulSetUpdateStrategy{Type: v1.OnDeleteStatefulSetStrategyType}
+	}
 	// BGP speaker is enabled on this instance, add a BGP speaker to the statefulset
 	if gw.Spec.BgpSpeaker.Enabled {
 		// We need to connect to the K8S API to make the BGP speaker work, this implies a ServiceAccount
@@ -1692,6 +1751,8 @@ func (c *Controller) getNatGwPod(name, namespace string) (*corev1.Pod, error) {
 	selector := labels.Set{"app": util.GenNatGwName(name), util.VpcNatGatewayLabel: "true"}.AsSelector()
 	pods, err := c.podsLister.Pods(namespace).List(selector)
 
+	// Legacy EIP and NAT writers own ordinal zero, never the mirror, even if it is the only running Pod.
+	pods = slices.DeleteFunc(slices.Clone(pods), func(p *corev1.Pod) bool { return p.Name == util.GenNatGwName(name)+"-1" })
 	switch {
 	case err != nil:
 		klog.Error(err)

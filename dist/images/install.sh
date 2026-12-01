@@ -506,6 +506,28 @@ spec:
                 hairpinSnat:
                   type: string
                   description: State of the lanIP fallback hairpin SNAT programmed on the NAT gateway (enable, disable, or unsupported when the running gateway image cannot switch it)
+                ha:
+                  type: object
+                  properties:
+                    eip: {type: string}
+                    eipUID: {type: string}
+                    ip: {type: string}
+                    mapping: {type: string}
+                    reason: {type: string}
+                    drainID: {type: string}
+                    draining: {type: boolean}
+                    primary:
+                      type: object
+                      properties:
+                        instance: {type: string}
+                        lanIP: {type: string}
+                        node: {type: string}
+                    secondary:
+                      type: object
+                      properties:
+                        instance: {type: string}
+                        lanIP: {type: string}
+                        node: {type: string}
                 dataplaneMode:
                   type: string
                   description: Active data plane mode configured on the NAT gateway ("stateless-nft" or empty for default)
@@ -879,6 +901,14 @@ spec:
                     traffic dialed at a FIP from inside the VPC is always SNAT'd to that FIP, and an
                     external client dialing it stays visible to its owner. Applied without Pod
                     recreation.
+                replicas:
+                  type: integer
+                  format: int32
+                  default: 1
+                  minimum: 1
+                  maximum: 2
+                lanBFD:
+                  type: boolean
                 dataplaneMode:
                   type: string
                   enum:
@@ -2823,6 +2853,8 @@ spec:
                       action:
                         type: string
                       match:
+                        type: string
+                      statelessEIP:
                         type: string
                       nextHopIP:
                         type: string

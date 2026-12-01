@@ -258,3 +258,27 @@ notrack 绕过了 conntrack defrag，UDP 大包分片中除首片外的报文不
 
 入向 ICMP unreachable / frag-needed 报文的外层 IP 会被改写，但内嵌载荷里的原始 IP 不做翻译。TCP 由 forward 链的 MSS 钳制避免分片，UDP 需由应用层控制包长不超过 MTU。
 
+
+### 单 StatefulSet 双副本：IPv4 公网 FIP / 独占 DNAT
+
+`VpcNatGateway.spec.replicas` 默认 1。双副本只支持一个 IPv4 EIP、一条 FIP 或独占 TCP/UDP DNAT；禁止 SNAT（包括 `/32`）、共享 DNAT、ClusterIP 和 EIP QoS。使用同一个 `natGwDp`，不要创建第二个网关或手动 scale StatefulSet。该功能不复制 conntrack，也不保证切换期间零丢包。
+
+先升级 CRD、controller、webhook、两节点 speaker 和网关脚本。准备跨两个节点的外部 OVN VLAN、`disableIPAM: true` 的 kube-ovn NAD、`node-route-eip-mode`、TC redirect 和上联 `/32` ECMP。两节点使用不同的 LAN IP；`-0` 保留 `spec.lanIp` 并持有业务 EIP，`-1` 不绑定该地址、不发 GARP。仅已验证双向映射和 TC 目标的本节点宣告。以下字段分别合入现有资源：
+
+```yaml
+# VpcNatGateway/public-gw
+spec:
+  replicas: 2
+  dataplaneMode: stateless-nft
+  noDefaultEIP: true
+---
+# 自定义 Vpc，例：只匹配后端回复外部测试客户端的流量，优先级高于通用 SNAT。
+spec:
+  policyRoutes:
+    - priority: 21100
+      match: 'ip4.src == 10.20.0.10 && tcp.src == 8080 && ip4.dst == 198.51.100.20'
+      action: reroute
+      statelessEIP: public-web
+```
+
+EIP 需要 BGP 宣告 annotation 和正确的 `externalSubnet`。FIP 回程不限制端口。通过 `status.ha` 检查每个实例的容器身份、节点、LAN IP 和映射；无健康成员时丢弃匹配流量。可先配置 VPC IPv4 `bfdPort`、网关 `lanBFD: true` 再扩容，探测只覆盖 LAN。双副本使用 OnDelete 更新策略以避免扩容时重建 `-0`；更新模板（如启用 BFD）时逐个替换 Pod，先确认另一端可接流。缩容前恢复正常的主节点和两端 speaker；控制器等待主端可服务、次端撤告确认及 OVN 下一跳移除后才减少 replicas。控制面不能确认时会停在排空阶段，不要强制删除 Pod。

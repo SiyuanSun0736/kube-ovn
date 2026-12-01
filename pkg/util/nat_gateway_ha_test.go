@@ -1,0 +1,48 @@
+package util
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	core "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	ovn "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+)
+
+func TestNATGatewayHAInventory(t *testing.T) {
+	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw"}, Spec: ovn.VpcNatGatewaySpec{Replicas: 2, DataplaneMode: NatDataplaneModeStatelessNft, NoDefaultEIP: true, ExternalSubnets: []string{"wan"}}}
+	e := &ovn.IptablesEIP{ObjectMeta: metav1.ObjectMeta{Name: "public", Annotations: map[string]string{BgpAnnotation: "true"}}, Spec: ovn.IptablesEIPSpec{NatGwDp: "gw", ExternalSubnet: "wan", V4ip: "198.51.100.3"}}
+	i := NATGatewayInventory{EIPs: []*ovn.IptablesEIP{e}, DNATs: []*ovn.IptablesDnatRule{{Spec: ovn.IptablesDnatRuleSpec{EIP: "public", InternalIP: "10.0.0.3", ExternalPort: "53", InternalPort: "8053", Protocol: "UDP"}}}}
+	_, rule, err := i.Mapping(g)
+	require.NoError(t, err)
+	require.Equal(t, []string{"dnat", e.Spec.V4ip, "10.0.0.3", "udp", "53", "8053"}, rule)
+	i.SNATs = []*ovn.IptablesSnatRule{{Spec: ovn.IptablesSnatRuleSpec{EIP: e.Name, InternalCIDR: "10.0.0.3/32"}}}
+	_, _, err = i.Mapping(g)
+	require.ErrorContains(t, err, "SNAT")
+	i.SNATs = nil
+	i.FIPs = []*ovn.IptablesFIPRule{{Spec: ovn.IptablesFIPRuleSpec{EIP: e.Name, InternalIP: "10.0.0.4"}}}
+	_, _, err = i.Mapping(g)
+	require.Error(t, err)
+	i.DNATs = nil
+	_, rule, err = i.Mapping(g)
+	require.NoError(t, err)
+	require.Equal(t, "fip", rule[0])
+	e.Spec.QoSPolicy = "limit"
+	_, _, err = i.Mapping(g)
+	require.Error(t, err)
+}
+
+func TestNATGatewayDrainGeneration(t *testing.T) {
+	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{UID: "gw", Generation: 3}, Status: ovn.VpcNatGatewayStatus{HA: &ovn.NatGatewayHAStatus{EIPUID: "id"}}}
+	p := &core.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod"}}
+	old := NatGatewayDrainToken(g, p)
+	g.Generation += 2
+	require.NotEqual(t, old, NatGatewayDrainToken(g, p))
+	old = NatGatewayDrainToken(g, p)
+	g.Status.HA.DrainID = "retry"
+	require.NotEqual(t, old, NatGatewayDrainToken(g, p))
+	old = NatGatewayDrainToken(g, p)
+	p.UID = "new"
+	require.NotEqual(t, old, NatGatewayDrainToken(g, p))
+}

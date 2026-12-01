@@ -42,6 +42,11 @@ type VpcNatGateway struct {
 }
 
 type VpcNatGatewaySpec struct {
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2
+	Replicas int32 `json:"replicas,omitempty"`
+	LanBFD   bool  `json:"lanBFD,omitempty"`
 	// Namespace where the NAT gateway StatefulSet/Pod will be created.
 	// If empty, defaults to the kube-ovn controller's own namespace (typically kube-system).
 	// +kubebuilder:validation:Optional
@@ -142,9 +147,29 @@ type VpcBgpSpeaker struct {
 	ExtraArgs             []string        `json:"extraArgs"`
 }
 
-// TODO: Consider removing redundant Status fields since statefulset template changes always trigger Pod recreation.
+// NatGatewayMember identifies the specific container that passed the data-plane checks.
+type NatGatewayMember struct {
+	Instance string `json:"instance"`
+	Node     string `json:"node"`
+	LanIP    string `json:"lanIP"`
+}
+
+// NatGatewayHAStatus is independently patched; empty fields explicitly revoke old credentials.
+type NatGatewayHAStatus struct {
+	DrainID   string           `json:"drainID"`
+	EIP       string           `json:"eip"`
+	EIPUID    string           `json:"eipUID"`
+	IP        string           `json:"ip"`
+	Mapping   string           `json:"mapping"`
+	Primary   NatGatewayMember `json:"primary"`
+	Secondary NatGatewayMember `json:"secondary"`
+	Draining  bool             `json:"draining"`
+	Reason    string           `json:"reason"`
+}
+
 type VpcNatGatewayStatus struct {
-	QoSPolicy string `json:"qosPolicy" patchStrategy:"merge"`
+	HA        *NatGatewayHAStatus `json:"ha,omitempty"`
+	QoSPolicy string              `json:"qosPolicy" patchStrategy:"merge"`
 	// HairpinSNAT is the state of the lanIP fallback currently programmed on the gateway Pod,
 	// "enable" or "disable" (see Spec.EnableLanIPAsHairpinSNAT), or "unsupported" when that Pod
 	// runs a gateway script that cannot switch it, in which case the Spec field only takes
@@ -170,7 +195,9 @@ type Route struct {
 }
 
 func (s *VpcNatGatewayStatus) Bytes() ([]byte, error) {
-	bytes, err := json.Marshal(s)
+	snapshot := *s
+	snapshot.HA = nil // independently reconciled; never replay a cached acknowledgement
+	bytes, err := json.Marshal(snapshot)
 	if err != nil {
 		return nil, err
 	}

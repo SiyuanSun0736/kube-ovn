@@ -1,0 +1,493 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
+
+	ovn "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/util"
+)
+
+func (c *Controller) natHAInventory() (*util.NATGatewayInventory, error) {
+	var i util.NATGatewayInventory
+	var err error
+	if i.EIPs, err = c.iptablesEipsLister.List(labels.Everything()); err != nil {
+		return nil, err
+	}
+	if i.FIPs, err = c.iptablesFipsLister.List(labels.Everything()); err != nil {
+		return nil, err
+	}
+	if i.DNATs, err = c.iptablesDnatRulesLister.List(labels.Everything()); err != nil {
+		return nil, err
+	}
+	if i.SNATs, err = c.iptablesSnatRulesLister.List(labels.Everything()); err != nil {
+		return nil, err
+	}
+	return &i, nil
+}
+
+func (c *Controller) haMapping(g *ovn.VpcNatGateway) (*ovn.IptablesEIP, []string, error) {
+	sub, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(g.Spec.ExternalSubnets))
+	if err != nil {
+		return nil, nil, err
+	}
+	if c.netAttachLister == nil {
+		return nil, nil, fmt.Errorf("gateway %s: NAD informer unavailable", g.Name)
+	}
+	if sub.Spec.Vlan == "" || !strings.HasSuffix(sub.Spec.Provider, ".ovn") {
+		return nil, nil, fmt.Errorf("gateway %s: external subnet %s must use an OVN VLAN", g.Name, sub.Name)
+	}
+	if sub.Annotations[util.NadMacvlanMasterAnnotation] != "" {
+		return nil, nil, fmt.Errorf("gateway %s: external subnet %s is macvlan", g.Name, sub.Name)
+	}
+	ns, name, err := c.getExternalSubnetNad(g)
+	if err != nil {
+		return nil, nil, err
+	}
+	nad, err := c.netAttachLister.NetworkAttachmentDefinitions(ns).Get(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	data := []byte(nad.Spec.Config)
+	conf, err := loadNetConf(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	disabled, err := attachmentIPAMDisabled(data, conf)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !util.IsOvnNetwork(conf) || !disabled {
+		return nil, nil, fmt.Errorf("gateway %s: NAD %s/%s must use kube-ovn with disableIPAM", g.Name, ns, name)
+	}
+	i, err := c.natHAInventory()
+	if err != nil {
+		return nil, nil, err
+	}
+	return i.Mapping(g)
+}
+
+func (c *Controller) haMemberPod(g *ovn.VpcNatGateway, ordinal int) (*core.Pod, error) {
+	p, err := c.podsLister.Pods(c.natGwNamespace(g)).Get(fmt.Sprintf("%s-%d", util.GenNatGwName(g.Name), ordinal))
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	return p, err
+}
+
+func (c *Controller) haMember(g *ovn.VpcNatGateway, p *core.Pod, provider string) ovn.NatGatewayMember {
+	var m ovn.NatGatewayMember
+	token := util.NatGatewayMemberInstance(g.Name, p)
+	if token == "" {
+		return m
+	}
+	ip, _ := util.SplitStringIP(p.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !addr.Is4() {
+		return m
+	}
+	return ovn.NatGatewayMember{Instance: token, Node: p.Spec.NodeName, LanIP: ip}
+}
+
+func (c *Controller) patchNatHA(g *ovn.VpcNatGateway, status *ovn.NatGatewayHAStatus) error {
+	if g.Status.HA == status || (status != nil && g.Status.HA != nil && *status == *g.Status.HA) {
+		return nil
+	}
+	body, err := json.Marshal(map[string]any{"metadata": map[string]string{"resourceVersion": g.ResourceVersion}, "status": map[string]any{"ha": status}})
+	if err != nil {
+		return err
+	}
+	_, err = c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Patch(context.Background(), g.Name, types.MergePatchType, body, metav1.PatchOptions{}, "status")
+	return err
+}
+
+// reconcileNatHAMembers runs before any scale-down. Keep the secondary selected
+// if the primary cannot serve the current mapping, even when replicas already says one.
+func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.StatefulSet) (bool, error) {
+	if g.Spec.Replicas != 2 && g.Status.HA == nil {
+		return true, nil
+	}
+	// Retrying is also necessary for changes in the actual nft rules/default route without a CR event.
+	c.addOrUpdateVpcNatGatewayQueue.AddAfter(g.Name, 15*time.Second)
+	e, rule, validationErr := c.haMapping(g)
+	h := &ovn.NatGatewayHAStatus{}
+	if validationErr != nil {
+		h.Reason = validationErr.Error()
+		klog.Errorf("reconcile HA gateway %s: %v", g.Name, validationErr)
+	}
+	if e != nil && e.DeletionTimestamp == nil && e.UID != "" && e.Status.IP != "" && e.Status.IP == e.Spec.V4ip {
+		h.EIP = e.Name
+		h.EIPUID = string(e.UID)
+		h.IP = e.Spec.V4ip
+		h.Mapping = strings.Join(rule, ",")
+	} else {
+		rule = nil
+	}
+	provider, err := c.GetSubnetProvider(g.Spec.Subnet)
+	if err != nil {
+		return false, err
+	}
+	if provider == "" {
+		provider = util.OvnProvider
+	}
+	p, err := c.haMemberPod(g, 0)
+	if err != nil {
+		return false, err
+	}
+	q, err := c.haMemberPod(g, 1)
+	if err != nil {
+		return false, err
+	}
+	if haPrimaryNeedsInit(g, p) {
+		c.initVpcNatGatewayQueue.Add(g.Name)
+	}
+	// Never publish a replacement rule using a credential from the previous
+	// mapping. Drop the old mirror table before allowing the primary writer to switch.
+	if oldHA := g.Status.HA; oldHA != nil && oldHA.Mapping != "" && (oldHA.Mapping != h.Mapping || oldHA.EIPUID != h.EIPUID) {
+		if p != nil && p.Status.Phase == core.PodRunning && p.DeletionTimestamp == nil {
+			if err := c.execNatGwRulesInPods([]*core.Pod{p}, "stateless-mirror-set", nil); err != nil {
+				return false, err
+			}
+		}
+		if q != nil && q.Status.Phase == core.PodRunning && q.DeletionTimestamp == nil {
+			if err := c.execNatGwRulesInPods([]*core.Pod{q}, "stateless-mirror-set", nil); err != nil {
+				return false, err
+			}
+		}
+		h.Mapping = ""
+		h.Reason = "ChangingMapping"
+		return false, c.patchNatHA(g, h)
+	}
+	if len(rule) > 0 {
+		m := c.haMember(g, p, provider)
+		op, args := "stateless-primary-check", rule
+		if rule[0] == "dnat" {
+			op, args = "ha-primary-dnat-set", rule[1:]
+		}
+		if m.Instance != "" && p.Annotations[util.VpcNatGatewayInitAnnotation] == "true" && c.execNatGwRulesInPods([]*core.Pod{p}, op, args) == nil {
+			h.Primary = m
+		}
+	}
+	shrinking := g.Spec.Replicas != 2
+	primaryServing := h.Primary.Instance != "" && p.Annotations[util.NatGatewayServingAck] == util.NatGatewayServingToken(g, p, h)
+	h.Draining = shrinking && (len(rule) == 0 || primaryServing) && validationErr == nil
+	if h.Draining {
+		h.DrainID = g.ResourceVersion
+		if prev := g.Status.HA; prev != nil && prev.Draining && prev.EIPUID == h.EIPUID && prev.Mapping == h.Mapping && prev.Primary == h.Primary {
+			h.DrainID = prev.DrainID
+		}
+	}
+	if q != nil && util.NatGatewayMemberInstance(g.Name, q) != "" {
+		m := c.haMember(g, q, provider)
+		prev := g.Status.HA
+		replay := prev != nil && prev.EIPUID == h.EIPUID && prev.Mapping == h.Mapping && prev.Secondary.Instance != ""
+		switch {
+		case h.Draining: // Leave the old table in place until both planes acknowledge withdrawal.
+		case len(rule) == 0 || (h.Primary.Instance == "" && !replay) || m.Instance == "" || (p != nil && p.Spec.NodeName == q.Spec.NodeName):
+			if err := c.execNatGwRulesInPods([]*core.Pod{q}, "stateless-mirror-set", nil); err != nil {
+				return false, err
+			}
+		default:
+			// The mirror must use the actual Multus interface names just like the primary.
+			args, err := c.natGatewayInterfaces(g, q)
+			if err != nil {
+				return false, err
+			}
+			op := "stateless-mirror-set"
+			if len(args) != 0 {
+				op = "stateless-mirror-set-ifaces"
+				args = append(args, rule...)
+			} else {
+				args = rule
+			}
+			if err := c.execNatGwRulesInPods([]*core.Pod{q}, op, args); err == nil {
+				h.Secondary = m
+			}
+		}
+	}
+	if h.Reason == "" {
+		switch {
+		case h.Draining:
+			h.Reason = "Draining"
+		case len(rule) == 0:
+			h.Reason = "WaitingForExclusiveMapping"
+		case h.Primary.Instance == "" || h.Secondary.Instance == "":
+			h.Reason = "Degraded"
+		default:
+			h.Reason = "Ready"
+		}
+	}
+	if g.Status.HA == nil || *g.Status.HA != *h {
+		if err := c.patchNatHA(g, h); err != nil {
+			return false, err
+		}
+		return !shrinking && validationErr == nil, nil
+	}
+	if validationErr != nil || !shrinking {
+		return validationErr == nil, nil
+	}
+	if !h.Draining {
+		return false, nil
+	}
+	if q == nil && (old == nil || old.Spec.Replicas == nil || *old.Spec.Replicas == 1) {
+		if p != nil && p.Status.Phase == core.PodRunning {
+			if err := c.execNatGwRulesInPods([]*core.Pod{p}, "stateless-mirror-set", nil); err != nil {
+				return false, err
+			}
+		}
+		return true, c.patchNatHA(g, nil)
+	}
+	if q != nil {
+		if h.IP != "" && q.Spec.NodeName != "" && q.Annotations[util.NatGatewayDrainAck] != util.NatGatewayDrainToken(g, q) {
+			return false, nil
+		}
+		m := c.haMember(g, q, provider)
+		lan, _ := util.SplitStringIP(q.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
+		if lan != "" {
+			rows, err := c.OVNNbClient.ListLogicalRouterPolicies(g.Spec.Vpc, -1, nil, true)
+			if err != nil {
+				return false, err
+			}
+			for _, r := range rows {
+				if slices.Contains(r.Nexthops, lan) || (r.Nexthop != nil && *r.Nexthop == lan) {
+					return false, nil
+				}
+			}
+		}
+		if m.Instance != "" {
+			if err := c.execNatGwRulesInPods([]*core.Pod{q}, "stateless-mirror-set", nil); err != nil {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
+
+func (c *Controller) statelessReturnHops(v *ovn.Vpc, name string, sessions map[string]string) ([]string, error) {
+	e, err := c.iptablesEipsLister.Get(name)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	g, err := c.vpcNatGatewayLister.Get(e.Spec.NatGwDp)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if g.Spec.Vpc != v.Name || g.DeletionTimestamp != nil || e.DeletionTimestamp != nil {
+		return nil, nil
+	}
+	h := g.Status.HA
+	if h == nil {
+		if g.Spec.Replicas == 2 || g.Spec.DataplaneMode != util.NatDataplaneModeStatelessNft || !e.Status.Ready {
+			return nil, nil
+		}
+		p, err := c.haMemberPod(g, 0)
+		if err != nil {
+			return nil, err
+		}
+		if util.NatGatewayMemberInstance(g.Name, p) == "" {
+			return nil, nil
+		}
+		_, rule, err := c.haMapping(g)
+		if err != nil {
+			klog.Errorf("resolve VPC %s EIP %s single gateway %s: %v", v.Name, name, g.Name, err)
+			return nil, nil
+		}
+		if len(rule) == 0 {
+			return nil, nil
+		}
+		op, args := "stateless-primary-check", rule
+		if rule[0] == "dnat" {
+			op, args = "ha-primary-dnat-check", rule[1:]
+		}
+		if err := c.execNatGwRulesInPods([]*core.Pod{p}, op, args); err != nil {
+			return nil, nil
+		}
+		return []string{g.Spec.LanIP}, nil
+	}
+	if h.EIPUID != string(e.UID) || h.IP != e.Spec.V4ip || h.Mapping == "" {
+		return nil, nil
+	}
+	var hops []string
+	for index, m := range []ovn.NatGatewayMember{h.Primary, h.Secondary} {
+		if m.Instance == "" {
+			continue
+		}
+		p, err := c.haMemberPod(g, index)
+		if err != nil {
+			return nil, err
+		}
+		if util.NatGatewayMemberInstance(g.Name, p) != m.Instance {
+			continue
+		}
+		hop, err := c.bfdGatewayHop(v, g, p, m.LanIP, sessions)
+		if err != nil {
+			return nil, err
+		}
+		if hop != "" {
+			hops = append(hops, hop)
+		}
+	}
+	return hops, nil
+}
+
+func (c *Controller) enqueueNATHA(obj any) {
+	if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = t.Obj
+	}
+	var name, eip string
+	switch o := obj.(type) {
+	case *core.Pod:
+		name = o.Labels[util.VpcNatGatewayNameLabel]
+	case *ovn.VpcNatGateway:
+		name = o.Name
+		if o.Status.HA != nil || o.Spec.Replicas == 2 {
+			c.addOrUpdateVpcQueue.Add(o.Spec.Vpc)
+		}
+	case *ovn.IptablesEIP:
+		name = o.Spec.NatGwDp
+	case *ovn.IptablesFIPRule:
+		eip = o.Spec.EIP
+	case *ovn.IptablesDnatRule:
+		eip = o.Spec.EIP
+	case *ovn.IptablesSnatRule:
+		eip = o.Spec.EIP
+	}
+	if eip != "" {
+		if e, err := c.iptablesEipsLister.Get(eip); err == nil {
+			name = e.Spec.NatGwDp
+		}
+	}
+	if name == "" {
+		return
+	}
+	g, err := c.vpcNatGatewayLister.Get(name)
+	if err != nil {
+		return
+	}
+	// A statelessEIP policy can remain after a completed scale-down. Keep its
+	// single primary next hop in sync with EIP, Pod and mapping changes too.
+	if v, err := c.vpcsLister.Get(g.Spec.Vpc); err == nil && slices.ContainsFunc(v.Spec.PolicyRoutes, func(r *ovn.PolicyRoute) bool { return r.StatelessEIP != "" }) {
+		c.addOrUpdateVpcQueue.Add(v.Name)
+	}
+	if g.Spec.Replicas == 2 || g.Status.HA != nil {
+		c.enqueueAddOrUpdateVpcNatGwByName(name, "HA member change")
+		c.addOrUpdateVpcQueue.Add(g.Spec.Vpc)
+	}
+}
+
+const (
+	natHAPrimaryProvider = "ovn.kubernetes.io/nat_gateway_primary_provider"
+	natHAPrimaryIP       = "ovn.kubernetes.io/nat_gateway_primary_ip"
+)
+
+func configureHAStatefulSet(sts *apps.StatefulSet, g *ovn.VpcNatGateway, provider string) {
+	sts.Spec.Replicas = &g.Spec.Replicas
+	sts.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{Type: apps.OnDeleteStatefulSetStrategyType}
+	if provider == "" {
+		provider = util.OvnProvider
+	}
+	a := sts.Spec.Template.Annotations
+	delete(a, fmt.Sprintf(util.IPAddressAnnotationTemplate, provider))
+	a[util.NatGatewayHAInterfaceOnly] = "true"
+	a[natHAPrimaryProvider] = provider
+	a[natHAPrimaryIP] = g.Spec.LanIP
+	af := g.Spec.Affinity.DeepCopy()
+	if af.PodAntiAffinity == nil {
+		af.PodAntiAffinity = &core.PodAntiAffinity{}
+	}
+	af.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution = append(af.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, core.PodAffinityTerm{TopologyKey: core.LabelHostname, LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{util.VpcNatGatewayNameLabel: g.Name}}})
+	sts.Spec.Template.Spec.Affinity = af
+}
+
+func (c *Controller) checkHARule(eipName, gwName string) error {
+	if c.vpcNatGatewayLister == nil {
+		return nil
+	}
+	if eipName != "" {
+		e, err := c.iptablesEipsLister.Get(eipName)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		gwName = e.Spec.NatGwDp
+	}
+	if gwName == "" {
+		return nil
+	}
+	g, err := c.vpcNatGatewayLister.Get(gwName)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if g.Spec.Replicas != 2 && g.Status.HA == nil {
+		return nil
+	}
+	e, rule, err := c.haMapping(g)
+	if err == nil && g.Status.HA != nil && g.Status.HA.Mapping != "" && (e == nil || g.Status.HA.EIPUID != string(e.UID) || g.Status.HA.Mapping != strings.Join(rule, ",")) {
+		return fmt.Errorf("gateway %s: waiting for old HA mapping to drain", g.Name)
+	}
+	return err
+}
+
+const natHAInitializedInstance = "ovn.kubernetes.io/nat_gateway_init_instance"
+
+func haPrimaryNeedsInit(g *ovn.VpcNatGateway, p *core.Pod) bool {
+	if (g.Spec.Replicas != 2 && g.Status.HA == nil) || p == nil {
+		return false
+	}
+	token := util.NatGatewayInstance(p)
+	if token == "" {
+		return false
+	}
+	if previous := p.Annotations[natHAInitializedInstance]; previous != "" {
+		return previous != token
+	}
+	return needRestartNatGatewayPod(p)
+}
+
+func (c *Controller) natGatewayReplayToken(gwName string) (string, error) {
+	if c.vpcNatGatewayLister != nil {
+		g, err := c.vpcNatGatewayLister.Get(gwName)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return "", err
+		}
+		if g != nil && (g.Spec.Replicas == 2 || g.Status.HA != nil) {
+			p, err := c.haMemberPod(g, 0)
+			if err != nil {
+				return "", err
+			}
+			if p == nil || util.NatGatewayInstance(p) == "" {
+				return "", fmt.Errorf("gateway %s: waiting for primary container", gwName)
+			}
+			return util.NatGatewayInstance(p), nil
+		}
+	}
+	if err := c.initCreateAt(gwName); err != nil {
+		return "", err
+	}
+	return natGwCreatedAT, nil
+}

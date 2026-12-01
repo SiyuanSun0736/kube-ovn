@@ -117,6 +117,9 @@ func natGwTCRedirectTarget(pod *corev1.Pod, subnet *kubeovnv1.Subnet, defaultPar
 				}
 			}
 		}
+		if pod.Annotations[util.NatGatewayHAInterfaceOnly] == "true" {
+			return TCRedirectTarget{}, fmt.Errorf("missing HA veth alias %q for pod %s/%s", alias, pod.Namespace, pod.Name)
+		}
 		if statusErr != nil {
 			if aliasErr != nil {
 				return TCRedirectTarget{}, fmt.Errorf("failed to locate host veth by alias %q for pod %s/%s (%s): %w (network status error: %w)", alias, pod.Namespace, pod.Name, expectedNetName, aliasErr, statusErr)

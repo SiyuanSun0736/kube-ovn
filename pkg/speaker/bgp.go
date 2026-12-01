@@ -245,10 +245,18 @@ func getNextHopFromPathAttributes(attrs []bgp.PathAttributeInterface) net.IP {
 // isRouteAnnounced checks if a route is already being announced by this BGP speaker.
 // Returns true if the route exists in the BGP RIB with a local next hop.
 func (c *Controller) isRouteAnnounced(route string) bool {
+	found, err := c.routeAnnounced(route)
+	if err != nil {
+		klog.Errorf("check announcement for %s: %v", route, err)
+	}
+	return found
+}
+
+func (c *Controller) routeAnnounced(route string) (bool, error) {
 	prefix, err := parsePrefix(route)
 	if err != nil {
 		klog.Errorf("failed to parse route %s: %v", route, err)
-		return false
+		return false, err
 	}
 
 	afi := prefixToAFI(prefix)
@@ -274,8 +282,8 @@ func (c *Controller) isRouteAnnounced(route string) bool {
 
 	if err := c.config.BgpServer.ListPath(listPathRequest, fn); err != nil {
 		klog.Errorf("failed to list paths for route %s: %v", route, err)
-		return false
+		return false, err
 	}
 
-	return found
+	return found, nil
 }

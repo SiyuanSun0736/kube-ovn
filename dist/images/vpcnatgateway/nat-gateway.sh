@@ -2585,6 +2585,82 @@ function nft_del_safe() {
 }
 
 
+# Atomically replace ONLY this replica's public mapping. Inbound packets are
+# L2-redirected to the veth by the node speaker: no duplicate address or GARP.
+function stateless_mirror_set() {
+    local tbl=kube_ovn_stateless_mirror mode=${1:-} vip=${2:-} backend=${3:-}
+    local proto=${4:-} ext=${5:-} int=${6:-} in_match="" out_match="" in_set="" out_set=""
+    if (( $# == 0 )); then
+        nft_del_safe delete table ip "$tbl"
+        return $?
+    fi
+    stateless_ipv4 "$vip" && stateless_ipv4 "$backend" || return 1
+    [[ $VPC_INTERFACE =~ ^[a-zA-Z0-9_.-]+$ && $EXTERNAL_INTERFACE =~ ^[a-zA-Z0-9_.-]+$ ]] || return 1
+    case "$mode:$#" in
+        fip:3) ;;
+        dnat:6)
+            [[ $proto == tcp || $proto == udp ]] && stateless_port "$ext" && stateless_port "$int" || return 1
+            in_match="$proto dport $((10#$ext))"; out_match="$proto sport $((10#$int))"
+            in_set="$proto dport set $((10#$int))"; out_set="$proto sport set $((10#$ext))" ;;
+        *) return 1 ;;
+    esac
+    # noIPAM: do not bind the VIP or send GARP on the secondary. Its own
+    # external default must still reach the configured on-link IPv4 gateway.
+    if [[ -n ${GATEWAY_V4:-} ]] && ! ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default'; then
+        stateless_ipv4 "$GATEWAY_V4" && ip -4 route replace default via "$GATEWAY_V4" dev "$EXTERNAL_INTERFACE" onlink || return 1
+    fi
+    # Without both directions routed correctly the instance must not be advertised.
+    ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default' || return 1
+    ip -4 route get "$backend" | grep -Fq " dev $VPC_INTERFACE " || return 1
+    nft -f - <<NFT
+add table ip $tbl
+delete table ip $tbl
+add table ip $tbl
+add chain ip $tbl pre { type filter hook prerouting priority -251; policy accept; }
+add chain ip $tbl post { type filter hook postrouting priority 98; policy accept; }
+add rule ip $tbl pre iifname "$EXTERNAL_INTERFACE" ip daddr $vip $in_match notrack ip daddr set $backend $in_set
+add rule ip $tbl pre iifname "$VPC_INTERFACE" fib daddr oifname "$EXTERNAL_INTERFACE" ip saddr $backend $out_match notrack
+add rule ip $tbl post iifname "$VPC_INTERFACE" oifname "$EXTERNAL_INTERFACE" ct state untracked ip saddr $backend $out_match ip saddr set $vip $out_set
+NFT
+}
+
+# Confirm that the primary's current namespace holds both directions of this mapping.
+# Exclusive DNAT on this release uses the normal iptables writer. Keep that
+# rule for single-replica rollback; overlay the untracked public path in the
+# separate HA table only after verifying its configured address and backend.
+function ha_primary_dnat_check() {
+    local vip=$1 backend=$2 proto=$3 ext=$4 int=$5
+    stateless_ipv4 "$vip" && stateless_ipv4 "$backend" && stateless_port "$ext" && stateless_port "$int" || return 1
+    [[ $proto == tcp || $proto == udp ]] || return 1
+    ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$vip" || return 1
+    ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default' || return 1
+    ip -4 route get "$backend" | grep -Fq " dev $VPC_INTERFACE " || return 1
+    "$iptables_cmd" -t nat -C SHARED_DNAT -p "$proto" -d "$vip" --dport "$ext" -j DNAT --to-destination "$backend:$int"
+}
+
+function stateless_primary_check() {
+    local mode=$1 vip=$2 backend=$3 proto=${4:-} ext=${5:-} int=${6:-}
+    local tbl=kube_ovn_stateless_nat suffix=${vip//./_}
+    stateless_ipv4 "$vip" && stateless_ipv4 "$backend" || return 1
+    ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$vip" || return 1
+    ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default' || return 1
+    ip -4 route get "$backend" | grep -Fq " dev $VPC_INTERFACE " || return 1
+    case "$mode:$#" in
+        fip:3)
+            nft get element ip "$tbl" sl_fip_dnat "{ $vip }" >/dev/null &&
+            nft get element ip "$tbl" sl_fip_snat "{ $backend }" >/dev/null &&
+            nft -nn list chain ip "$tbl" "sl_fin_$suffix" | grep -Fq "ip daddr set $backend" &&
+            nft -nn list chain ip "$tbl" "sl_fout_$suffix" | grep -Fq "ip saddr set $vip" ;;
+        dnat:6)
+            [[ $proto == tcp || $proto == udp ]] && stateless_port "$ext" && stateless_port "$int" || return 1
+            nft get element ip "$tbl" sl_dnat_in "{ $proto . $ext . $vip }" >/dev/null &&
+            nft get element ip "$tbl" sl_dnat_out "{ $proto . $int . $backend }" >/dev/null &&
+            nft -nn list chain ip "$tbl" "sl_din_${proto}_${suffix}_$ext" | grep -Fq "ip daddr set $backend $proto dport set $int" &&
+            nft -nn list chain ip "$tbl" "sl_dout_${proto}_${suffix}_$ext" | grep -Fq "ip saddr set $vip $proto sport set $ext" ;;
+        *) return 1 ;;
+    esac
+}
+
 # stateless_init 初始化全局无状态表、Map 容器及基础 Hook 链，开销恒定为 1 对 Hook。
 # - 入向 FIP 查 map 改写目的 IP 并打 notrack，DNAT vmap 分发至子链改写端口与 IP
 # - 出向严格仅对已建立无状态映射（FIP/DNAT）的报文打 notrack，避免破坏有状态 Service/SNAT 回包
@@ -3036,6 +3112,13 @@ opt=$1
 shift
 case $opt in
     stateless-init) stateless_init "$@" ;;
+    ha-primary-dnat-check) ha_primary_dnat_check "$@" ;;
+    ha-primary-dnat-set) ha_primary_dnat_check "$@" && stateless_mirror_set dnat "$@" ;;
+    stateless-primary-check) stateless_primary_check "$@" ;;
+    stateless-mirror-set-ifaces)
+        IFS=, read -r VPC_INTERFACE EXTERNAL_INTERFACE <<< "$1"; shift
+        stateless_mirror_set "$@" ;;
+    stateless-mirror-set) stateless_mirror_set "$@" ;;
     stateless-fip-add) stateless_fip_add "$@" ;;
     stateless-fip-del) stateless_fip_del "$@" ;;
     stateless-dnat-add) stateless_dnat_add "$@" ;;

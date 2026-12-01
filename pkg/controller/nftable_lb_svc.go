@@ -671,6 +671,9 @@ func (c *Controller) programNftableLbServiceIdentities(gateway, eipIP string, po
 func (c *Controller) programNftableLbServiceDirect(svc *v1.Service, gateway, eipIP string,
 	desired map[string]*kubeovnv1.IptablesDnatRule, ledger []*kubeovnv1.IptablesDnatRule,
 ) error {
+	if g, err := c.vpcNatGatewayLister.Get(gateway); err == nil && (g.Spec.Replicas == 2 || g.Status.HA != nil) {
+		return fmt.Errorf("service %s/%s: shared DNAT is not supported by HA gateway %s", svc.Namespace, svc.Name, gateway)
+	}
 	pods, err := c.getNatGwPods(gateway, c.natGwNamespaceByName(gateway), false)
 	if err != nil {
 		return err
