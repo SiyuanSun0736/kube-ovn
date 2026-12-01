@@ -304,7 +304,7 @@ func (c *Controller) localGatewayPath(eip *kubeovnv1.IptablesEIP) (routed, ready
 				return true, false
 			}
 			for _, p := range pods {
-				if p.Spec.NodeName == c.config.NodeName && isPodRunning(p) && util.IsRoutedGatewayMember(p) && p.Annotations[util.VpcNatGatewayInitAnnotation] == "true" && routedEIPReachable(p, eip.Spec.V4ip) {
+				if p.Spec.NodeName == c.config.NodeName && isPodRunning(p) && util.IsRoutedGatewayMember(p) && p.Annotations[util.VpcNatGatewayInitAnnotation] == "true" && util.RoutedVIPHealthy(p, eip.Spec.V4ip) && routedEIPReachable(p, eip.Spec.V4ip) {
 					return true, true
 				}
 			}

@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
+
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 // Administrators provision each WAN table's gateway and connected routes in the
@@ -31,7 +34,8 @@ func parseRoutedWAN(raw string) ([]routedWAN, error) {
 	}
 	seen := map[netip.Prefix]bool{}
 	for _, w := range entries {
-		if !w.Prefix.Addr().Is4() || w.Prefix != w.Prefix.Masked() || seen[w.Prefix] || w.Table < 1 || (w.Table >= 252 && w.Table <= 255) || w.Table > 2147483647 || w.Priority < 2 || w.Priority >= 32766 {
+		explicitMain := len(entries) == 1 && w.Prefix.Bits() == 0 && w.Table == unix.RT_TABLE_MAIN
+		if !w.Prefix.Addr().Is4() || w.Prefix != w.Prefix.Masked() || seen[w.Prefix] || w.Table < 1 || (w.Table >= 252 && w.Table <= 255 && !explicitMain) || w.Table > 2147483647 || w.Priority < 2 || w.Priority >= 32766 {
 			return nil, fmt.Errorf("invalid or duplicate routed WAN prefix %s, table %d priority %d", w.Prefix, w.Table, w.Priority)
 		}
 		seen[w.Prefix] = true
@@ -97,34 +101,98 @@ func ownedWANRule(r netlink.Rule) (vipWANRule, bool) {
 	return vipWANRule{vip, r.IifName, r.Table, r.Priority}, ok
 }
 
-func syncWANRules(node string, desired map[vipWANRule]bool) {
-	existing, err := netlink.RuleList(netlink.FAMILY_V4)
+// Return only VIPs for which all desired selectors were actually observed.
+// A write error for one VIP must neither renew its lease nor suppress other VIPs.
+func syncWANRules(node string, desired map[vipWANRule]bool) map[netip.Addr]bool {
+	return reconcileWANRules(node, desired, netlink.RuleList, netlink.RuleAdd, netlink.RuleDel)
+}
+
+func reconcileWANRules(node string, desired map[vipWANRule]bool, list func(int) ([]netlink.Rule, error), add, del func(*netlink.Rule) error) map[netip.Addr]bool {
+	existing, err := list(netlink.FAMILY_V4)
 	if err != nil {
 		klog.Errorf("list routed WAN rules on %s: %v", node, err)
-		return
+		return nil
 	}
+	present := make(map[vipWANRule]bool)
 	var stale []netlink.Rule
 	for _, r := range existing {
-		key, ok := ownedWANRule(r)
+		k, ok := ownedWANRule(r)
 		if !ok {
 			continue
 		}
-		if !desired[key] {
+		present[k] = true
+		if !desired[k] {
 			stale = append(stale, r)
-		} else {
-			delete(desired, key)
 		}
 	}
-	// Install replacements first so a failed allocation keeps the old path.
+	failed := make(map[netip.Addr]bool)
 	for k := range desired {
-		if err := netlink.RuleAdd(k.rule()); err != nil {
-			klog.Errorf("add routed WAN rule on %s VIP %s iif %q table %d priority %d: %v", node, k.vip, k.iif, k.table, k.priority, err)
-			return
+		if !present[k] {
+			if err := add(k.rule()); err != nil {
+				klog.Errorf("add WAN rule on %s VIP %s iif %q table %d priority %d: %v", node, k.vip, k.iif, k.table, k.priority, err)
+				failed[k.vip] = true
+			}
 		}
 	}
 	for _, r := range stale {
-		if err := netlink.RuleDel(&r); err != nil {
-			klog.Errorf("delete routed WAN rule on %s %s iif %q: %v", node, r.String(), r.IifName, err)
+		k, _ := ownedWANRule(r)
+		if failed[k.vip] {
+			continue
+		}
+		if err := del(&r); err != nil {
+			klog.Errorf("delete WAN rule on %s VIP %s iif %q table %d priority %d: %v", node, k.vip, k.iif, k.table, k.priority, err)
+			failed[k.vip] = true
 		}
 	}
+	if len(desired) == 0 {
+		return nil
+	}
+	existing, err = list(netlink.FAMILY_V4)
+	if err != nil {
+		klog.Errorf("read back WAN selectors on %s: %v", node, err)
+		return nil
+	}
+	clear(present)
+	for _, r := range existing {
+		if k, ok := ownedWANRule(r); ok {
+			present[k] = true
+			if !desired[k] {
+				failed[k.vip] = true
+			}
+		}
+	}
+	verified := make(map[netip.Addr]bool)
+	for k := range desired {
+		if !present[k] {
+			failed[k.vip] = true
+		}
+		verified[k.vip] = true
+	}
+	for vip := range failed {
+		delete(verified, vip)
+	}
+	return verified
+}
+
+func checkRoutedWANGateway(node string, table int) bool {
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		klog.Errorf("read WAN table %d on %s: %v", table, node, err)
+		return false
+	}
+	for _, r := range routes {
+		if r.Dst != nil && r.Dst.String() != "0.0.0.0/0" || r.Type != unix.RTN_UNICAST || r.Gw == nil {
+			continue
+		}
+		link, err := netlink.LinkByIndex(r.LinkIndex)
+		if err != nil || link.Attrs().Flags&net.FlagUp == 0 {
+			continue
+		}
+		_, _, err = util.ArpResolve(link.Attrs().Name, r.Gw.String(), 300*time.Millisecond, 3, nil)
+		if err == nil {
+			return true
+		}
+		klog.Errorf("probe WAN table %d dev %s gateway %s on %s: %v", table, link.Attrs().Name, r.Gw, node, err)
+	}
+	return false
 }

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 
@@ -57,18 +58,28 @@ func (c *Controller) syncRoutedReturnPaths(vpc *kubeovnv1.Vpc, gateways []*kubeo
 		if err != nil {
 			return err
 		}
-		hops, err := natGwVipRouteNextHops(gw, pods)
-		if err != nil {
-			return err
-		}
-		if len(hops) == 0 {
-			continue
-		}
 		matches, err := c.gatewayReturnMatches(gw)
 		if err != nil {
 			return err
 		}
-		for _, match := range matches {
+		for match, vip := range matches {
+			var eligible []*corev1.Pod
+			for _, p := range pods {
+				if !util.RoutedVIPHealthy(p, vip) {
+					continue
+				}
+				node, err := c.nodesLister.Get(p.Spec.NodeName)
+				if err == nil && nodeReady(node) {
+					eligible = append(eligible, p)
+				}
+			}
+			hops, err := natGwVipRouteNextHops(gw, eligible)
+			if err != nil {
+				return err
+			}
+			if len(hops) == 0 {
+				continue
+			}
 			if old, ok := desired[match]; ok && old.gateway != gw.Name {
 				return fmt.Errorf("ambiguous backend route %s on gateways %s and %s", match, old.gateway, gw.Name)
 			}
@@ -110,7 +121,7 @@ func (c *Controller) syncRoutedReturnPaths(vpc *kubeovnv1.Vpc, gateways []*kubeo
 	return nil
 }
 
-func (c *Controller) gatewayReturnMatches(gw *kubeovnv1.VpcNatGateway) ([]string, error) {
+func (c *Controller) gatewayReturnMatches(gw *kubeovnv1.VpcNatGateway) (map[string]string, error) {
 	selector := labels.SelectorFromSet(labels.Set{util.VpcNatGatewayNameLabel: gw.Name})
 	fips, err := c.iptablesFipsLister.List(selector)
 	if err != nil {
@@ -128,18 +139,18 @@ func (c *Controller) gatewayReturnMatches(gw *kubeovnv1.VpcNatGateway) ([]string
 			guards = append(guards, "ip4.dst != "+v4)
 		}
 	}
-	matches := make([]string, 0, len(fips)+len(dnats))
+	matches := make(map[string]string, len(fips)+len(dnats))
 	for _, f := range fips {
 		if f.DeletionTimestamp == nil && f.Status.Ready && f.Status.NatGwDp == gw.Name && f.Status.InternalIP == f.Spec.InternalIP {
 			if m := backendReturnMatch(f.Spec.InternalIP, "", "", guards); m != "" {
-				matches = append(matches, m)
+				matches[m] = f.Status.V4ip
 			}
 		}
 	}
 	for _, d := range dnats {
 		if d.DeletionTimestamp == nil && d.Status.Ready && d.Status.NatGwDp == gw.Name && d.Spec.EIP != "" && d.Spec.Type != kubeovnv1.DnatRuleTypeShare && d.Status.InternalIP == d.Spec.InternalIP && d.Status.InternalPort == d.Spec.InternalPort && d.Status.Protocol == d.Spec.Protocol {
 			if m := backendReturnMatch(d.Spec.InternalIP, d.Spec.Protocol, d.Spec.InternalPort, guards); m != "" {
-				matches = append(matches, m)
+				matches[m] = d.Status.V4ip
 			}
 		}
 	}

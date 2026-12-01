@@ -1,15 +1,21 @@
 package daemon
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -34,6 +40,9 @@ func (c *Controller) reconcileRoutedEIPs() {
 			local[p.Namespace+"/"+getNatGwNameFromPod(p)] = p
 		}
 	}
+	observed := time.Now()
+	health := make(map[*corev1.Pod][]string)
+	defer func() { c.publishRoutedHealth(local, health, observed) }()
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Protocol: routedEIPProtocol, Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_PROTOCOL|netlink.RT_FILTER_TABLE)
 	if err != nil {
 		klog.Errorf("list routed EIP routes on %s: %v", c.config.NodeName, err)
@@ -59,6 +68,8 @@ func (c *Controller) reconcileRoutedEIPs() {
 		klog.Errorf("list EIPs on %s: %v", c.config.NodeName, err)
 		return
 	}
+	candidates := make(map[netip.Addr]*corev1.Pod)
+	tableHealth := make(map[int]bool)
 	keep := make(map[string]bool)
 	for _, e := range eips {
 		ns := e.Spec.Namespace
@@ -79,11 +90,27 @@ func (c *Controller) reconcileRoutedEIPs() {
 			klog.Errorf("sync routed EIP %s (%s) for gateway %s/%s: %v", e.Name, vip, ns, p.Name, err)
 			continue
 		}
+		var usable bool
 		for _, rule := range wantedWANRules(wans, vip, dev) {
+			if rule.iif != "" {
+				ok, checked := tableHealth[rule.table]
+				if !checked {
+					ok = checkRoutedWANGateway(node.Name, rule.table)
+					tableHealth[rule.table] = ok
+				}
+				usable = ok
+			}
 			wanRules[rule] = true
 		}
+		if usable {
+			candidates[vip] = p
+		}
 	}
-	syncWANRules(node.Name, wanRules)
+	for vip := range syncWANRules(node.Name, wanRules) {
+		if p := candidates[vip]; p != nil {
+			health[p] = append(health[p], vip.String())
+		}
+	}
 	for _, r := range routes {
 		if r.Dst == nil || keep[r.Dst.IP.String()] {
 			continue
@@ -98,6 +125,25 @@ func (c *Controller) reconcileRoutedEIPs() {
 		}
 		if err := netlink.RouteDel(&r); err != nil {
 			klog.Errorf("delete stale routed EIP %s dev %s: %v", r.Dst, link.Attrs().Name, err)
+		}
+	}
+}
+
+func (c *Controller) publishRoutedHealth(local map[string]*corev1.Pod, health map[*corev1.Pod][]string, observed time.Time) {
+	for _, p := range local {
+		vips := health[p]
+		slices.Sort(vips)
+		value := util.RoutedVIPHealthValue(p, vips, observed)
+		if p.Annotations[util.RoutedVIPHealthAnnotation] == value {
+			continue
+		}
+		// The immutable UID precondition prevents an old observation from overwriting a replacement Pod's lease.
+		data, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": p.UID, "annotations": map[string]string{util.RoutedVIPHealthAnnotation: value}}})
+		if err == nil {
+			_, err = c.config.KubeClient.CoreV1().Pods(p.Namespace).Patch(context.Background(), p.Name, types.MergePatchType, data, metav1.PatchOptions{})
+		}
+		if err != nil {
+			klog.Errorf("publish WAN health on %s for %s/%s uid %s VIPs %v: %v", c.config.NodeName, p.Namespace, p.Name, p.UID, vips, err)
 		}
 	}
 }

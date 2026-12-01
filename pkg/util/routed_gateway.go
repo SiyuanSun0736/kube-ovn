@@ -3,8 +3,10 @@ package util
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
 	corev1 "k8s.io/api/core/v1"
@@ -45,4 +47,45 @@ func IsRoutedGatewayMember(pod *corev1.Pod) bool {
 	suffix, ok := strings.CutPrefix(pod.Name, sts+"-")
 	ordinal, err := strconv.ParseUint(suffix, 10, 31)
 	return ok && err == nil && strconv.FormatUint(ordinal, 10) == suffix
+}
+
+// A positive WAN health observation is a lease, not a permanent grant. Both
+// consumers expire it even if the daemon stops or cannot write the API.
+const (
+	RoutedVIPHealthAnnotation = "ovn.kubernetes.io/routed-vip-health"
+	routedHealthLifetime      = 30 * time.Second
+)
+
+func routedHealthFields(raw, uid string, now time.Time) ([]string, time.Duration) {
+	fields := strings.Fields(raw)
+	if len(fields) < 3 || uid == "" || fields[0] != uid {
+		return nil, 0
+	}
+	ts, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return nil, 0
+	}
+	age := now.Sub(time.Unix(ts, 0))
+	if age < 0 || age >= routedHealthLifetime {
+		return nil, 0
+	}
+	return fields[2:], age
+}
+
+func RoutedVIPHealthValue(p *corev1.Pod, vips []string, observed time.Time) string {
+	uid := string(p.UID)
+	if len(vips) == 0 {
+		return uid
+	}
+	raw := p.Annotations[RoutedVIPHealthAnnotation]
+	previous, age := routedHealthFields(raw, uid, observed)
+	if slices.Equal(vips, previous) && age < routedHealthLifetime/3 {
+		return raw
+	}
+	return uid + " " + strconv.FormatInt(observed.Unix(), 10) + " " + strings.Join(vips, " ")
+}
+
+func RoutedVIPHealthy(p *corev1.Pod, vip string) bool {
+	vips, _ := routedHealthFields(p.Annotations[RoutedVIPHealthAnnotation], string(p.UID), time.Now())
+	return slices.Contains(vips, vip)
 }
