@@ -180,19 +180,46 @@ func checkRoutedWANGateway(node string, table int) bool {
 		klog.Errorf("read WAN table %d on %s: %v", table, node, err)
 		return false
 	}
-	for _, r := range routes {
-		if r.Dst != nil && r.Dst.String() != "0.0.0.0/0" || r.Type != unix.RTN_UNICAST || r.Gw == nil {
-			continue
-		}
-		link, err := netlink.LinkByIndex(r.LinkIndex)
-		if err != nil || link.Attrs().Flags&net.FlagUp == 0 {
-			continue
-		}
-		_, _, err = util.ArpResolve(link.Attrs().Name, r.Gw.String(), 300*time.Millisecond, 3, nil)
-		if err == nil {
-			return true
-		}
-		klog.Errorf("probe WAN table %d dev %s gateway %s on %s: %v", table, link.Attrs().Name, r.Gw, node, err)
+	r := preferredWANDefault(routes)
+	if r == nil {
+		return false
 	}
-	return false
+	link, err := netlink.LinkByIndex(r.LinkIndex)
+	if err != nil {
+		klog.Errorf("read link %d for WAN table %d gateway %s on %s: %v", r.LinkIndex, table, r.Gw, node, err)
+		return false
+	}
+	if link.Attrs().Flags&net.FlagUp == 0 {
+		return false
+	}
+	_, _, err = util.ArpResolve(link.Attrs().Name, r.Gw.String(), 300*time.Millisecond, 3, nil)
+	if err != nil {
+		klog.Errorf("probe WAN table %d dev %s gateway %s on %s: %v", table, link.Attrs().Name, r.Gw, node, err)
+		return false
+	}
+	return true
+}
+
+// Each WAN has one designated next hop. A working backup route must not
+// certify a broken preferred route, or one path of an ambiguous ECMP default.
+func preferredWANDefault(routes []netlink.Route) *netlink.Route {
+	var best *netlink.Route
+	var tied bool
+	for i := range routes {
+		r := &routes[i]
+		if r.Dst != nil && r.Dst.String() != "0.0.0.0/0" {
+			continue
+		}
+		switch {
+		case best == nil || r.Priority < best.Priority:
+			best = r
+			tied = false
+		case r.Priority == best.Priority:
+			tied = true
+		}
+	}
+	if best == nil || tied || best.Type != unix.RTN_UNICAST || best.Gw.To4() == nil || best.LinkIndex == 0 || len(best.MultiPath) != 0 {
+		return nil
+	}
+	return best
 }

@@ -8,6 +8,7 @@ import (
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -83,6 +84,15 @@ func TestRoutedWANNetns(t *testing.T) {
 	check("lost default", both, true, false)
 	require.NoError(t, netlink.RouteAdd(&route))
 	check("restored default", both, true, true)
+	// The backup is reachable, but a lower-metric blackhole is the installed default.
+	require.NoError(t, netlink.RouteDel(&route))
+	route.Priority = 200
+	require.NoError(t, netlink.RouteAdd(&route))
+	blackhole := netlink.Route{Dst: &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}, Table: 502, Type: unix.RTN_BLACKHOLE, Family: netlink.FAMILY_V4, Priority: 100}
+	require.NoError(t, netlink.RouteAdd(&blackhole))
+	check("reachable backup behind blackhole", both, true, false)
+	require.NoError(t, netlink.RouteDel(&blackhole))
+	check("backup now preferred", both, true, true)
 	check("explicit main", `[{"prefix":"0.0.0.0/0","priority":2100,"table":254}]`, true, true)
 	check("remove opt-in", "", false, false)
 }
