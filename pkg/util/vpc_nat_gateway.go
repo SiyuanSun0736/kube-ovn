@@ -356,5 +356,9 @@ const NatGatewayHAInterfaceOnly = "ovn.kubernetes.io/nat_gateway_ha_veth_only"
 const NatGatewayServingAck = "ovn.kubernetes.io/nat_gateway_serving_ack"
 
 func NatGatewayServingToken(g *kubeovnv1.VpcNatGateway, p *corev1.Pod, h *kubeovnv1.NatGatewayHAStatus) string {
-	return fmt.Sprintf("%s/%d/%s/%s/%s", g.UID, g.Generation, NatGatewayInstance(p), h.EIPUID, h.Mapping)
+	m := h.Primary
+	if p.Name != GenNatGwPodName(g.Name) {
+		m = h.Secondary
+	}
+	return fmt.Sprintf("%s/%s/%d/%s/%s", g.UID, NatGatewayInstance(p), m.Veth, h.EIPUID, h.Mapping)
 }

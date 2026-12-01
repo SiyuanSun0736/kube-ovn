@@ -109,6 +109,11 @@ func natGwTCRedirectTarget(pod *corev1.Pod, subnet *kubeovnv1.Subnet, defaultPar
 				var hostLink netlink.Link
 				hostLink, aliasErr = lookupByAlias(alias)
 				if aliasErr == nil && hostLink != nil {
+					if pod.Annotations[util.NatGatewayHAInterfaceOnly] == "true" {
+						if _, ok := hostLink.(*netlink.Veth); !ok {
+							return TCRedirectTarget{}, fmt.Errorf("interface with alias %q is not a veth", alias)
+						}
+					}
 					gwRedirectTarget := TCRedirectTarget{TargetIfindex: hostLink.Attrs().Index, ParentIfindex: 0, TargetMAC: gwNet1Mac}
 					if !validTCRedirectTarget(gwRedirectTarget) {
 						return TCRedirectTarget{}, fmt.Errorf("invalid target for Pod %s/%s", pod.Namespace, pod.Name)

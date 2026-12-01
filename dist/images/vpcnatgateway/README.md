@@ -261,18 +261,22 @@ notrack 绕过了 conntrack defrag，UDP 大包分片中除首片外的报文不
 
 ### 单 StatefulSet 双副本：IPv4 公网 FIP / 独占 DNAT
 
-`VpcNatGateway.spec.replicas` 默认 1。双副本只支持一个 IPv4 EIP、一条 FIP 或独占 TCP/UDP DNAT；禁止 SNAT（包括 `/32`）、共享 DNAT、ClusterIP 和 EIP QoS。使用同一个 `natGwDp`，不要创建第二个网关或手动 scale StatefulSet。该功能不复制 conntrack，也不保证切换期间零丢包。
+`VpcNatGateway.spec.replicas` 默认 `1`。双副本使用同一个 `natGwDp` 管理 IPv4 FIP 或独占 TCP/UDP DNAT，每个网关只绑定一个业务 EIP。两个 Pod 强制跨节点，分别分配 LAN IP 和公网 veth MAC。两端在 `net1` 绑定同一个 `/32`，通过宿主 veth 的 TC 入口过滤器阻断 ARP，再关闭 `net1` ARP。状态化 SNAT、共享 DNAT、ClusterIP、会话亲和、EIP QoS 和 Hairpin 属于单副本场景。
 
-先升级 CRD、controller、webhook、两节点 speaker 和网关脚本。准备跨两个节点的外部 OVN VLAN、`disableIPAM: true` 的 kube-ovn NAD、`node-route-eip-mode`、TC redirect 和上联 `/32` ECMP。两节点使用不同的 LAN IP；`-0` 保留 `spec.lanIp` 并持有业务 EIP，`-1` 不绑定该地址、不发 GARP。仅已验证双向映射和 TC 目标的本节点宣告。以下字段分别合入现有资源：
+升级 CRD、Controller、Webhook、两节点 Speaker 和网关镜像。外部网络使用启用了 `disableIPAM: true` 的 Kube-OVN `.ovn` Underlay veth-pair NAD，IPv4 下一跳取外部 Subnet 的 `spec.gateway`。两节点 Speaker 使用 `--node-route-eip-mode` 和 TC BPF redirect，并各自选择公网 VLAN 上的节点地址作为 BGP 下一跳。上联允许两个节点的业务 EIP 源流量并启用 ECMP。业务 `/32` 只经上联路由交付，应从 OVN 和宿主机的代理 ARP 配置中排除。
 
 ```yaml
 # VpcNatGateway/public-gw
+metadata:
+  annotations:
+    ovn.kubernetes.io/ha-next-hop-mac: "02:00:00:00:00:01"
+    ovn.kubernetes.io/ha-probe-ip: "203.0.113.1"
 spec:
   replicas: 2
   dataplaneMode: stateless-nft
   noDefaultEIP: true
 ---
-# 自定义 Vpc，例：只匹配后端回复外部测试客户端的流量，优先级高于通用 SNAT。
+# 自定义 Vpc，示例只匹配后端发往公网测试客户端的 TCP 回包。
 spec:
   policyRoutes:
     - priority: 21100
@@ -281,4 +285,8 @@ spec:
       statelessEIP: public-web
 ```
 
-EIP 需要 BGP 宣告 annotation 和正确的 `externalSubnet`。FIP 回程不限制端口。通过 `status.ha` 检查每个实例的容器身份、节点、LAN IP 和映射；无健康成员时丢弃匹配流量。可先配置 VPC IPv4 `bfdPort`、网关 `lanBFD: true` 再扩容，探测只覆盖 LAN。双副本使用 OnDelete 更新策略以避免扩容时重建 `-0`；更新模板（如启用 BFD）时逐个替换 Pod，先确认另一端可接流。缩容前恢复正常的主节点和两端 speaker；控制器等待主端可服务、次端撤告确认及 OVN 下一跳移除后才减少 replicas。控制面不能确认时会停在排空阶段，不要强制删除 Pod。
+EIP 需要 BGP 宣告 annotation，`externalSubnet` 与网关一致。FIP 的回程策略无需匹配端口。`ha-probe-ip` 是专用 ICMP 探测端点。探测请求从业务 EIP 发出，经 `net1` 的永久邻居和 `onlink` 默认路由发送。端点需把 echo reply 直接送回请求端 `net1` 的 MAC，以便成员在发布 BGP 前验证自己的公网回程。端点地址应专用于探测，其 echo reply 会交给网关本地 socket。上联 MAC 变化时更新 `ha-next-hop-mac`，Controller 会重配两个 Pod 的邻居并重新探测。配置检查或探测失败的成员退出 BGP 和 OVN 回程。OVN 在没有可用成员时丢弃 `statelessEIP` 策略命中的回包。可配合 VPC IPv4 `bfdPort` 与 `lanBFD: true` 检查 LAN 路径。
+
+扩容前确认现有 `-0` 也使用无默认公网地址的 NAD。扩容期间 `-0` 保留 LAN IP，`-1` 就绪后先接流。`status.ha.reason` 显示 `WaitingForUpstreamRoute` 时，在上联实际 FIB 确认该 `/32` 已使用 `-1` 所在节点作为下一跳，再把网关的 `ovn.kubernetes.io/ha-routed-eip` 设为当前业务 EIP。Controller 随后切换 `-0`，两端接流后状态变为 `Ready`。从零创建双副本网关时直接使用路由模式。
+
+缩容设为 `replicas: 1`。Controller 等待 `-0` 接流和 `-1` 从 BGP、OVN 回程退出。确认上联 FIB 已移除 `-1` 的节点下一跳后，将 `ovn.kubernetes.io/ha-drain-confirmed` 设为当前 `status.ha.drainID`。随后 Controller 删除 `-1`，恢复 `-0` 的地址前缀和 ARP。扩缩容保留 StatefulSet `OnDelete` 策略，更新网关镜像时逐个替换 Pod，并在替换下一实例前等待另一端恢复接流。

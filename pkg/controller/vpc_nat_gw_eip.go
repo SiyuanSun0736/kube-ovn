@@ -627,6 +627,18 @@ func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
 		klog.Error(err)
 		return err
 	}
+	if g, err := c.vpcNatGatewayLister.Get(dp); err == nil && g.Status.HA != nil && g.Status.HA.Routed {
+		index := util.NatGatewayGuardIndex(gwPod, time.Now())
+		if index == 0 {
+			return fmt.Errorf("HA gateway %s: waiting for ARP guard on pod %s/%s", dp, gwPod.Namespace, gwPod.Name)
+		}
+		args, err := c.haPublicArgs(g, gwPod, index)
+		if err != nil {
+			return err
+		}
+		vip, _, _ := strings.Cut(addrV4, "/")
+		return c.execNatGwRules(gwPod, "ha-eip-add", append(args, vip))
+	}
 	return c.execNatGwRules(gwPod, natGwEipAdd, []string{addrV4})
 }
 

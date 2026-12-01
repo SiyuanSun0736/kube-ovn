@@ -19,7 +19,7 @@ func TestSpeakerHASecondaryWithoutPrimary(t *testing.T) {
 	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "public"}}
 	e := &ovn.IptablesEIP{ObjectMeta: metav1.ObjectMeta{Name: "e", UID: "id", Annotations: map[string]string{util.BgpAnnotation: "true"}}, Spec: ovn.IptablesEIPSpec{V4ip: "192.0.2.9", NatGwDp: g.Name}}
 	q := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: util.GenNatGwName(g.Name) + "-1", UID: "uid", Namespace: ns, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: util.GenNatGwName(g.Name)}}, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Spec: core.PodSpec{NodeName: "node-b"}, Status: core.PodStatus{Phase: core.PodRunning, Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}, ContainerStatuses: []core.ContainerStatus{{Name: "vpc-nat-gw", ContainerID: "containerd://a", State: core.ContainerState{Running: &core.ContainerStateRunning{}}}}}}
-	g.Status.HA = &ovn.NatGatewayHAStatus{EIP: e.Name, EIPUID: string(e.UID), IP: e.Spec.V4ip, Mapping: "rule", Secondary: ovn.NatGatewayMember{Node: "node-b", Instance: util.NatGatewayInstance(q)}}
+	g.Status.HA = &ovn.NatGatewayHAStatus{EIP: e.Name, EIPUID: string(e.UID), IP: e.Spec.V4ip, Mapping: "rule", Secondary: ovn.NatGatewayMember{Node: "node-b", Instance: util.NatGatewayInstance(q), Veth: 72}}
 	idx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	require.NoError(t, idx.Add(q))
 	c := Controller{config: &Configuration{NodeName: "node-b", VpcNatGwNamespace: ns, EnableTcBpfRedirect: true}, gwPodsLister: corelisters.NewPodLister(idx)}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +75,13 @@ func (c *Controller) haMapping(g *ovn.VpcNatGateway) (*ovn.IptablesEIP, []string
 	if !util.IsOvnNetwork(conf) || !disabled {
 		return nil, nil, fmt.Errorf("gateway %s: NAD %s/%s must use kube-ovn with disableIPAM", g.Name, ns, name)
 	}
+	if g.Spec.Replicas == 2 || g.Status.HA != nil {
+		nextHop, _ := util.SplitStringIP(sub.Spec.Gateway)
+		addr, err := netip.ParseAddr(nextHop)
+		if err != nil || !addr.Is4() || !addr.IsGlobalUnicast() {
+			return nil, nil, fmt.Errorf("gateway %s: external subnet %s requires an IPv4 next hop", g.Name, sub.Name)
+		}
+	}
 	i, err := c.natHAInventory()
 	if err != nil {
 		return nil, nil, err
@@ -115,6 +123,79 @@ func (c *Controller) patchNatHA(g *ovn.VpcNatGateway, status *ovn.NatGatewayHASt
 	return err
 }
 
+// haPublicInterfaces resolves the same interfaces used by the NAT rules.
+func (c *Controller) haPublicInterfaces(g *ovn.VpcNatGateway, p *core.Pod) (string, error) {
+	interfaces, err := c.natGatewayInterfaces(g, p)
+	if err != nil {
+		return "", err
+	}
+	if len(interfaces) == 0 {
+		return "eth0,net1", nil
+	}
+	return interfaces[0], nil
+}
+
+func (c *Controller) haPublicArgs(g *ovn.VpcNatGateway, p *core.Pod, index int) ([]string, error) {
+	ifaces, err := c.haPublicInterfaces(g, p)
+	if err != nil {
+		return nil, err
+	}
+	sub, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(g.Spec.ExternalSubnets))
+	if err != nil {
+		return nil, err
+	}
+	mac, probe, err := util.NatGatewayHAExternal(g)
+	if err != nil {
+		return nil, err
+	}
+	nextHop, _ := util.SplitStringIP(sub.Spec.Gateway)
+	return []string{ifaces, strconv.Itoa(index), nextHop, mac, probe}, nil
+}
+
+func (c *Controller) programHAPublic(g *ovn.VpcNatGateway, p *core.Pod, m ovn.NatGatewayMember, rule []string) ovn.NatGatewayMember {
+	m.Veth = util.NatGatewayGuardIndex(p, time.Now())
+	if m.Veth == 0 {
+		return ovn.NatGatewayMember{}
+	}
+	args, err := c.haPublicArgs(g, p, m.Veth)
+	if err == nil {
+		err = c.execNatGwRules(p, "ha-public-set", append(args, rule...))
+	}
+	if err != nil {
+		klog.Errorf("HA gateway %s EIP %s Pod %s/%s veth %d public return check failed: %v", g.Name, rule[1], p.Namespace, p.Name, m.Veth, err)
+		return ovn.NatGatewayMember{}
+	}
+	return m
+}
+
+func (c *Controller) restoreHAPrimary(g *ovn.VpcNatGateway, p *core.Pod, h *ovn.NatGatewayHAStatus) error {
+	ifaces, err := c.haPublicInterfaces(g, p)
+	if err != nil {
+		return err
+	}
+	sub, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(g.Spec.ExternalSubnets))
+	if err != nil {
+		return err
+	}
+	cidr, _ := util.SplitStringIP(sub.Spec.CIDRBlock)
+	prefix, err := netip.ParsePrefix(cidr)
+	if err != nil || !prefix.Addr().Is4() {
+		return fmt.Errorf("gateway %s subnet %s: cannot restore EIP %s with CIDR %q", g.Name, sub.Name, h.IP, cidr)
+	}
+	nextHop, _ := util.SplitStringIP(sub.Spec.Gateway)
+	var address string
+	if h.IP != "" {
+		address = fmt.Sprintf("%s/%d", h.IP, prefix.Bits())
+	}
+	return c.execNatGwRulesInPods([]*core.Pod{p}, "ha-public-restore", []string{ifaces, address, nextHop})
+}
+
+func haSpeakerServing(g *ovn.VpcNatGateway, p *core.Pod, h *ovn.NatGatewayHAStatus, m ovn.NatGatewayMember) bool {
+	return m.Instance != "" && util.NatGatewayMemberInstance(g.Name, p) == m.Instance &&
+		(m.Veth == 0 || util.NatGatewayGuardIndex(p, time.Now()) == m.Veth) &&
+		p.Annotations[util.NatGatewayServingAck] == util.NatGatewayServingToken(g, p, h)
+}
+
 // reconcileNatHAMembers runs before any scale-down. Keep the secondary selected
 // if the primary cannot serve the current mapping, even when replicas already says one.
 func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.StatefulSet) (bool, error) {
@@ -124,7 +205,7 @@ func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.State
 	// Retrying is also necessary for changes in the actual nft rules/default route without a CR event.
 	c.addOrUpdateVpcNatGatewayQueue.AddAfter(g.Name, 15*time.Second)
 	e, rule, validationErr := c.haMapping(g)
-	h := &ovn.NatGatewayHAStatus{}
+	h := &ovn.NatGatewayHAStatus{Routed: (old == nil && g.Spec.Replicas == 2) || (g.Status.HA != nil && g.Status.HA.Routed)}
 	if validationErr != nil {
 		h.Reason = validationErr.Error()
 		klog.Errorf("reconcile HA gateway %s: %v", g.Name, validationErr)
@@ -164,7 +245,11 @@ func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.State
 			}
 		}
 		if q != nil && q.Status.Phase == core.PodRunning && q.DeletionTimestamp == nil {
-			if err := c.execNatGwRulesInPods([]*core.Pod{q}, "stateless-mirror-set", nil); err != nil {
+			ifaces, err := c.haPublicInterfaces(g, q)
+			if err != nil {
+				return false, err
+			}
+			if err := c.execNatGwRulesInPods([]*core.Pod{q}, "ha-public-clear", []string{ifaces, oldHA.IP}); err != nil {
 				return false, err
 			}
 		}
@@ -172,18 +257,28 @@ func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.State
 		h.Reason = "ChangingMapping"
 		return false, c.patchNatHA(g, h)
 	}
+	if prev := g.Status.HA; prev != nil && prev.EIPUID == h.EIPUID && prev.Mapping == h.Mapping {
+		h.MappingProgrammed = prev.MappingProgrammed
+	}
 	if len(rule) > 0 {
 		m := c.haMember(g, p, provider)
 		op, args := "stateless-primary-check", rule
 		if rule[0] == "dnat" {
 			op, args = "ha-primary-dnat-set", rule[1:]
+			if h.Routed {
+				op = "ha-primary-dnat-check"
+			}
 		}
 		if m.Instance != "" && p.Annotations[util.VpcNatGatewayInitAnnotation] == "true" && c.execNatGwRulesInPods([]*core.Pod{p}, op, args) == nil {
+			h.MappingProgrammed = true
+			if h.Routed {
+				m = c.programHAPublic(g, p, m, rule)
+			}
 			h.Primary = m
 		}
 	}
 	shrinking := g.Spec.Replicas != 2
-	primaryServing := h.Primary.Instance != "" && p.Annotations[util.NatGatewayServingAck] == util.NatGatewayServingToken(g, p, h)
+	primaryServing := haSpeakerServing(g, p, h, h.Primary)
 	h.Draining = shrinking && (len(rule) == 0 || primaryServing) && validationErr == nil
 	if h.Draining {
 		h.DrainID = g.ResourceVersion
@@ -193,39 +288,32 @@ func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.State
 	}
 	if q != nil && util.NatGatewayMemberInstance(g.Name, q) != "" {
 		m := c.haMember(g, q, provider)
-		prev := g.Status.HA
-		replay := prev != nil && prev.EIPUID == h.EIPUID && prev.Mapping == h.Mapping && prev.Secondary.Instance != ""
 		switch {
 		case h.Draining: // Leave the old table in place until both planes acknowledge withdrawal.
-		case len(rule) == 0 || (h.Primary.Instance == "" && !replay) || m.Instance == "" || (p != nil && p.Spec.NodeName == q.Spec.NodeName):
+		case len(rule) == 0 || !h.MappingProgrammed || m.Instance == "" || (p != nil && p.Spec.NodeName == q.Spec.NodeName):
 			if err := c.execNatGwRulesInPods([]*core.Pod{q}, "stateless-mirror-set", nil); err != nil {
 				return false, err
 			}
 		default:
-			// The mirror must use the actual Multus interface names just like the primary.
-			args, err := c.natGatewayInterfaces(g, q)
-			if err != nil {
-				return false, err
-			}
-			op := "stateless-mirror-set"
-			if len(args) != 0 {
-				op = "stateless-mirror-set-ifaces"
-				args = append(args, rule...)
-			} else {
-				args = rule
-			}
-			if err := c.execNatGwRulesInPods([]*core.Pod{q}, op, args); err == nil {
-				h.Secondary = m
-			}
+			h.Secondary = c.programHAPublic(g, q, m, rule)
 		}
 	}
+	secondaryServing := haSpeakerServing(g, q, h, h.Secondary)
+	if !shrinking && !h.Routed && secondaryServing && g.Annotations[util.NatGatewayHARoutedEIP] == h.IP {
+		// Allow the primary guard to be installed only once the other node is
+		// forwarding and the network operator has checked the upstream FIB.
+		h.Routed = true
+	}
+
 	if h.Reason == "" {
 		switch {
 		case h.Draining:
 			h.Reason = "Draining"
 		case len(rule) == 0:
 			h.Reason = "WaitingForExclusiveMapping"
-		case h.Primary.Instance == "" || h.Secondary.Instance == "":
+		case !h.Routed && secondaryServing:
+			h.Reason = "WaitingForUpstreamRoute"
+		case !primaryServing || !secondaryServing || h.Primary.Veth == 0:
 			h.Reason = "Degraded"
 		default:
 			h.Reason = "Ready"
@@ -245,7 +333,11 @@ func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.State
 	}
 	if q == nil && (old == nil || old.Spec.Replicas == nil || *old.Spec.Replicas == 1) {
 		if p != nil && p.Status.Phase == core.PodRunning {
-			if err := c.execNatGwRulesInPods([]*core.Pod{p}, "stateless-mirror-set", nil); err != nil {
+			if h.Routed {
+				if err := c.restoreHAPrimary(g, p, h); err != nil {
+					return false, err
+				}
+			} else if err := c.execNatGwRulesInPods([]*core.Pod{p}, "stateless-mirror-set", nil); err != nil {
 				return false, err
 			}
 		}
@@ -267,6 +359,9 @@ func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.State
 					return false, nil
 				}
 			}
+		}
+		if h.Routed && h.IP != "" && q.Spec.NodeName != "" && g.Annotations[util.NatGatewayHADrainConfirmed] != h.DrainID {
+			return false, nil
 		}
 		if m.Instance != "" {
 			if err := c.execNatGwRulesInPods([]*core.Pod{q}, "stateless-mirror-set", nil); err != nil {
@@ -297,7 +392,7 @@ func (c *Controller) statelessReturnHops(v *ovn.Vpc, name string, sessions map[s
 	}
 	h := g.Status.HA
 	if h == nil {
-		if g.Spec.Replicas == 2 || g.Spec.DataplaneMode != util.NatDataplaneModeStatelessNft || !e.Status.Ready {
+		if g.Spec.DataplaneMode != util.NatDataplaneModeStatelessNft || !e.Status.Ready {
 			return nil, nil
 		}
 		p, err := c.haMemberPod(g, 0)
@@ -329,14 +424,14 @@ func (c *Controller) statelessReturnHops(v *ovn.Vpc, name string, sessions map[s
 	}
 	var hops []string
 	for index, m := range []ovn.NatGatewayMember{h.Primary, h.Secondary} {
-		if m.Instance == "" {
+		if m.Instance == "" || (index == 1 && m.Veth == 0) {
 			continue
 		}
 		p, err := c.haMemberPod(g, index)
 		if err != nil {
 			return nil, err
 		}
-		if util.NatGatewayMemberInstance(g.Name, p) != m.Instance {
+		if !haSpeakerServing(g, p, h, m) {
 			continue
 		}
 		hop, err := c.bfdGatewayHop(v, g, p, m.LanIP, sessions)

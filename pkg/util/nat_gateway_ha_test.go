@@ -2,6 +2,7 @@ package util
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
@@ -11,7 +12,7 @@ import (
 )
 
 func TestNATGatewayHAInventory(t *testing.T) {
-	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw"}, Spec: ovn.VpcNatGatewaySpec{Replicas: 2, DataplaneMode: NatDataplaneModeStatelessNft, NoDefaultEIP: true, ExternalSubnets: []string{"wan"}}}
+	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Annotations: map[string]string{NatGatewayHANeighborMAC: "02:12:34:56:78:90", NatGatewayHAProbeIP: "198.51.100.1"}}, Spec: ovn.VpcNatGatewaySpec{Replicas: 2, DataplaneMode: NatDataplaneModeStatelessNft, NoDefaultEIP: true, ExternalSubnets: []string{"wan"}}}
 	e := &ovn.IptablesEIP{ObjectMeta: metav1.ObjectMeta{Name: "public", Annotations: map[string]string{BgpAnnotation: "true"}}, Spec: ovn.IptablesEIPSpec{NatGwDp: "gw", ExternalSubnet: "wan", V4ip: "198.51.100.3"}}
 	i := NATGatewayInventory{EIPs: []*ovn.IptablesEIP{e}, DNATs: []*ovn.IptablesDnatRule{{Spec: ovn.IptablesDnatRuleSpec{EIP: "public", InternalIP: "10.0.0.3", ExternalPort: "53", InternalPort: "8053", Protocol: "UDP"}}}}
 	_, rule, err := i.Mapping(g)
@@ -45,4 +46,16 @@ func TestNATGatewayDrainGeneration(t *testing.T) {
 	old = NatGatewayDrainToken(g, p)
 	p.UID = "new"
 	require.NotEqual(t, old, NatGatewayDrainToken(g, p))
+}
+
+func TestNatGatewayGuardIndex(t *testing.T) {
+	p := &core.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod", Annotations: map[string]string{
+		NatGatewayHAARPGuard: "pod/containerd://one|72|1000",
+	}}, Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{{
+		Name: "vpc-nat-gw", ContainerID: "containerd://one", State: core.ContainerState{Running: &core.ContainerStateRunning{}},
+	}}}}
+	require.Equal(t, 72, NatGatewayGuardIndex(p, time.Unix(1010, 0)))
+	require.Zero(t, NatGatewayGuardIndex(p, time.Unix(1050, 0)))
+	p.Status.ContainerStatuses[0].ContainerID = "containerd://two"
+	require.Zero(t, NatGatewayGuardIndex(p, time.Unix(1010, 0)))
 }

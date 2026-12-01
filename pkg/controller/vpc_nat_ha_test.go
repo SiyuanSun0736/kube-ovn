@@ -1,7 +1,9 @@
 package controller
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	apps "k8s.io/api/apps/v1"
@@ -59,23 +61,35 @@ func TestHAStatelessPolicySurvivesPrimaryLoss(t *testing.T) {
 	q.Status.Conditions = []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}
 	q.Status.ContainerStatuses = []core.ContainerStatus{{Name: vpcNatGwContainerName, ContainerID: "containerd://instance-b", State: core.ContainerState{Running: &core.ContainerStateRunning{}}}}
 	e := &ovn.IptablesEIP{ObjectMeta: metav1.ObjectMeta{Name: "public", UID: "eip-uid"}, Spec: ovn.IptablesEIPSpec{NatGwDp: g.Name, V4ip: "192.0.2.1"}}
-	g.Status.HA = &ovn.NatGatewayHAStatus{EIP: e.Name, EIPUID: string(e.UID), IP: e.Spec.V4ip, Mapping: "fip,192.0.2.1,10.0.0.8", Primary: ovn.NatGatewayMember{Instance: "missing", LanIP: "10.0.0.2"}, Secondary: ovn.NatGatewayMember{Instance: util.NatGatewayInstance(q), LanIP: "10.0.0.3", Node: q.Spec.NodeName}}
+	g.Status.HA = &ovn.NatGatewayHAStatus{EIP: e.Name, EIPUID: string(e.UID), IP: e.Spec.V4ip, Mapping: "fip,192.0.2.1,10.0.0.8", Primary: ovn.NatGatewayMember{Instance: "missing", LanIP: "10.0.0.2"}, Secondary: ovn.NatGatewayMember{Instance: util.NatGatewayInstance(q), LanIP: "10.0.0.3", Node: q.Spec.NodeName, Veth: 72}}
+	q.Annotations = map[string]string{
+		util.NatGatewayServingAck: util.NatGatewayServingToken(g, q, g.Status.HA),
+		util.NatGatewayHAARPGuard: fmt.Sprintf("%s|72|%d", util.NatGatewayInstance(q), time.Now().Unix()),
+	}
 	v := &ovn.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}, Spec: ovn.VpcSpec{PolicyRoutes: []*ovn.PolicyRoute{{Priority: 21100, Match: "ip4.src == 10.0.0.8", Action: ovn.PolicyRouteActionReroute, StatelessEIP: e.Name}}}}
 	for _, tc := range []struct {
 		name    string
 		restart bool
-	}{{"only secondary", false}, {"secondary restarted before replay", true}} {
+		noTC    bool
+		noGuard bool
+	}{{"only secondary", false, false, false}, {"secondary restarted before replay", true, false, false}, {"TC not ready", false, true, false}, {"ARP guard not ready", false, false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := q.DeepCopy()
 			if tc.restart {
 				pod.Status.ContainerStatuses[0].ContainerID = "containerd://new"
+			}
+			if tc.noTC {
+				delete(pod.Annotations, util.NatGatewayServingAck)
+			}
+			if tc.noGuard {
+				delete(pod.Annotations, util.NatGatewayHAARPGuard)
 			}
 			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*ovn.VpcNatGateway{g}, IptablesEIPs: []*ovn.IptablesEIP{e}, Pods: []*core.Pod{pod}})
 			require.NoError(t, err)
 			routes, err := fc.fakeController.resolveStatelessPolicies(v, map[string]string{})
 			require.NoError(t, err)
 			require.Empty(t, v.Spec.PolicyRoutes[0].NextHopIP)
-			if tc.restart {
+			if tc.restart || tc.noTC || tc.noGuard {
 				require.Equal(t, ovn.PolicyRouteActionDrop, routes[0].Action)
 				require.Empty(t, routes[0].NextHopIP)
 			} else {

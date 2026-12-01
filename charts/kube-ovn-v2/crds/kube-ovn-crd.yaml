@@ -228,17 +228,21 @@ spec:
                     reason: {type: string}
                     drainID: {type: string}
                     draining: {type: boolean}
+                    routed: {type: boolean}
+                    mappingProgrammed: {type: boolean}
                     primary:
                       type: object
                       properties:
                         instance: {type: string}
                         lanIP: {type: string}
+                        veth: {type: integer}
                         node: {type: string}
                     secondary:
                       type: object
                       properties:
                         instance: {type: string}
                         lanIP: {type: string}
+                        veth: {type: integer}
                         node: {type: string}
                 dataplaneMode:
                   type: string

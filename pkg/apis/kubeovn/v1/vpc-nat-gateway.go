@@ -152,19 +152,22 @@ type NatGatewayMember struct {
 	Instance string `json:"instance"`
 	Node     string `json:"node"`
 	LanIP    string `json:"lanIP"`
+	Veth     int    `json:"veth"`
 }
 
 // NatGatewayHAStatus is independently patched; empty fields explicitly revoke old credentials.
 type NatGatewayHAStatus struct {
-	DrainID   string           `json:"drainID"`
-	EIP       string           `json:"eip"`
-	EIPUID    string           `json:"eipUID"`
-	IP        string           `json:"ip"`
-	Mapping   string           `json:"mapping"`
-	Primary   NatGatewayMember `json:"primary"`
-	Secondary NatGatewayMember `json:"secondary"`
-	Draining  bool             `json:"draining"`
-	Reason    string           `json:"reason"`
+	Routed            bool             `json:"routed"`
+	DrainID           string           `json:"drainID"`
+	EIP               string           `json:"eip"`
+	EIPUID            string           `json:"eipUID"`
+	IP                string           `json:"ip"`
+	Mapping           string           `json:"mapping"`
+	MappingProgrammed bool             `json:"mappingProgrammed"`
+	Primary           NatGatewayMember `json:"primary"`
+	Secondary         NatGatewayMember `json:"secondary"`
+	Draining          bool             `json:"draining"`
+	Reason            string           `json:"reason"`
 }
 
 type VpcNatGatewayStatus struct {

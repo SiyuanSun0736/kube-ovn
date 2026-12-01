@@ -229,12 +229,12 @@ function init() {
     # This is especially useful to update the MAC of the nexthop we announce to the BGP speaker
     # Only send ARP if there are IP addresses on the external interface (skip in no-IPAM mode)
     external_ips=$(ip -4 addr show dev $EXTERNAL_INTERFACE | awk '/inet /{print $2}' | cut -d/ -f1)
-    if [ -n "$external_ips" ]; then
+    if [ -n "$external_ips" ] && ! ha_arp_disabled; then
         echo "Sending gratuitous ARP for external IPs on $EXTERNAL_INTERFACE"
         echo "$external_ips" | xargs -n1 arping -I $EXTERNAL_INTERFACE -c 3 -U
         echo "Gratuitous ARP completed"
     else
-        echo "INFO: No IP addresses on $EXTERNAL_INTERFACE, skipping gratuitous ARP (no-IPAM mode or waiting for EIP allocation)"
+        echo "INFO: Skipping gratuitous ARP on $EXTERNAL_INTERFACE (no address or ARP disabled)"
     fi
 
     # The controller records this Pod as initialized only after this command succeeds, so the
@@ -2585,8 +2585,78 @@ function nft_del_safe() {
 }
 
 
-# Atomically replace ONLY this replica's public mapping. Inbound packets are
-# L2-redirected to the veth by the node speaker: no duplicate address or GARP.
+function ha_arp_disabled() {
+    ip -o link show dev "$EXTERNAL_INTERFACE" | grep -Eq '[<,]NOARP[,>]'
+}
+
+# The peer ifindex is read in the Pod namespace. A guard ack from a previous
+# sandbox must never authorize changing this namespace's public address.
+function ha_eip_add() {
+    local peer=$1 next_hop=$2 mac=$3 probe=$4 vip=$5 current
+    [[ $peer =~ ^[1-9][0-9]*$ && $mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || return 1
+    stateless_ipv4 "$vip" && stateless_ipv4 "$next_hop" && stateless_ipv4 "$probe" || return 1
+    [[ $probe != "$vip" && $next_hop != "$vip" ]] || return 1
+    [[ $(ip -o link show dev "$EXTERNAL_INTERFACE" | sed -n 's/^[0-9]*: [^@]*@if\([0-9]*\):.*/\1/p') == "$peer" ]] || return 1
+    ip link set dev "$EXTERNAL_INTERFACE" arp off || return 1
+    for current in $(ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk -v vip="$vip" '$4 ~ /\// { split($4,a,"/"); if(a[1]==vip && a[2]!=32) print $4 }'); do
+        ip -4 addr del "$current" dev "$EXTERNAL_INTERFACE" || return 1
+    done
+    ip -4 addr replace "$vip/32" dev "$EXTERNAL_INTERFACE" || return 1
+    ip -4 neigh replace "$next_hop" lladdr "$mac" dev "$EXTERNAL_INTERFACE" nud permanent || return 1
+    ip -4 route replace default via "$next_hop" dev "$EXTERNAL_INTERFACE" onlink || return 1
+    ip -4 route get "$probe" from "$vip" | grep -Fq "via $next_hop dev $EXTERNAL_INTERFACE " || return 1
+}
+
+function ha_public_set() {
+    local probe=$4 vip=$6 skip_probe
+    ha_eip_add "$1" "$2" "$3" "$probe" "$vip" || return 1
+    shift 4
+
+    # A dedicated on-link reflector returns the probe to this member's MAC.
+    # Both the HA rules and the primary's legacy FIP need to let that echo reply
+    # reach the local socket, without exempting any application traffic.
+    skip_probe="ip saddr $probe ip daddr $vip icmp type echo-reply return"
+    if nft list set ip kube_ovn_stateless_nat sl_ha_probe >/dev/null 2>&1; then
+        nft -f - <<NFT || return 1
+flush set ip kube_ovn_stateless_nat sl_ha_probe
+add element ip kube_ovn_stateless_nat sl_ha_probe { $probe . $vip }
+NFT
+    fi
+    HA_PROBE_RULE=$skip_probe stateless_mirror_set "$@" || return 1
+    timeout 3 ping -n -c 1 -I "$vip" "$probe" >/dev/null
+}
+
+function ha_public_clear() {
+    local vip=$1
+    stateless_ipv4 "$vip" || return 1
+    stateless_mirror_set || return 1
+    if ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk '{print $4}' | grep -Fxq "$vip/32"; then
+        ip -4 addr del "$vip/32" dev "$EXTERNAL_INTERFACE" || return 1
+    fi
+}
+
+function ha_public_restore() {
+    local cidr=$1 next_hop=$2 vip=${1%/*}
+    stateless_ipv4 "$next_hop" || return 1
+    if [[ -n $cidr ]]; then
+        stateless_ipv4 "$vip" && [[ $cidr =~ /[0-9]+$ ]] || return 1
+    fi
+    stateless_mirror_set || return 1
+    if nft list set ip kube_ovn_stateless_nat sl_ha_probe >/dev/null 2>&1; then
+        nft flush set ip kube_ovn_stateless_nat sl_ha_probe || return 1
+    fi
+    if [[ -n $cidr ]]; then
+        if [[ $cidr != "$vip/32" ]] && ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk '{print $4}' | grep -Fxq "$vip/32"; then
+            ip -4 addr del "$vip/32" dev "$EXTERNAL_INTERFACE" || return 1
+        fi
+        ip -4 addr replace "$cidr" dev "$EXTERNAL_INTERFACE" || return 1
+    fi
+    ip -4 neigh flush to "$next_hop" dev "$EXTERNAL_INTERFACE" nud permanent || return 1
+    ip link set dev "$EXTERNAL_INTERFACE" arp on
+}
+
+# Atomically replace this replica's public mapping. The node speaker uses the
+# local veth MAC for ingress, independently of the shared /32's ARP state.
 function stateless_mirror_set() {
     local tbl=kube_ovn_stateless_mirror mode=${1:-} vip=${2:-} backend=${3:-}
     local proto=${4:-} ext=${5:-} int=${6:-} in_match="" out_match="" in_set="" out_set=""
@@ -2604,20 +2674,26 @@ function stateless_mirror_set() {
             in_set="$proto dport set $((10#$int))"; out_set="$proto sport set $((10#$ext))" ;;
         *) return 1 ;;
     esac
-    # noIPAM: do not bind the VIP or send GARP on the secondary. Its own
-    # external default must still reach the configured on-link IPv4 gateway.
+    # Legacy setup during the transition still uses the configured on-link gateway.
     if [[ -n ${GATEWAY_V4:-} ]] && ! ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default'; then
         stateless_ipv4 "$GATEWAY_V4" && ip -4 route replace default via "$GATEWAY_V4" dev "$EXTERNAL_INTERFACE" onlink || return 1
     fi
     # Without both directions routed correctly the instance must not be advertised.
     ip -4 route show default dev "$EXTERNAL_INTERFACE" | grep -q '^default' || return 1
     ip -4 route get "$backend" | grep -Fq " dev $VPC_INTERFACE " || return 1
+    local probe_rule="" hairpin_rule=""
+    if [[ -n ${HA_PROBE_RULE:-} ]]; then
+        probe_rule="add rule ip $tbl pre iifname \"$EXTERNAL_INTERFACE\" $HA_PROBE_RULE"
+        hairpin_rule="add rule ip $tbl pre iifname \"$VPC_INTERFACE\" ip daddr $vip drop"
+    fi
     nft -f - <<NFT
 add table ip $tbl
 delete table ip $tbl
 add table ip $tbl
 add chain ip $tbl pre { type filter hook prerouting priority -251; policy accept; }
 add chain ip $tbl post { type filter hook postrouting priority 98; policy accept; }
+$probe_rule
+$hairpin_rule
 add rule ip $tbl pre iifname "$EXTERNAL_INTERFACE" ip daddr $vip $in_match notrack ip daddr set $backend $in_set
 add rule ip $tbl pre iifname "$VPC_INTERFACE" fib daddr oifname "$EXTERNAL_INTERFACE" ip saddr $backend $out_match notrack
 add rule ip $tbl post iifname "$VPC_INTERFACE" oifname "$EXTERNAL_INTERFACE" ct state untracked ip saddr $backend $out_match ip saddr set $vip $out_set
@@ -2674,6 +2750,7 @@ add chain ip kube_ovn_stateless_nat prerouting { type filter hook prerouting pri
 add chain ip kube_ovn_stateless_nat forward { type filter hook forward priority mangle; policy accept; }
 add chain ip kube_ovn_stateless_nat postrouting { type filter hook postrouting priority 99; policy accept; }
 
+add set ip kube_ovn_stateless_nat sl_ha_probe { type ipv4_addr . ipv4_addr; }
 add set ip kube_ovn_stateless_nat sl_notrack_ips { type ipv4_addr; }
 add set ip kube_ovn_stateless_nat sl_notrack_tuples { type inet_proto . inet_service . ipv4_addr; }
 
@@ -2686,6 +2763,7 @@ flush chain ip kube_ovn_stateless_nat prerouting
 flush chain ip kube_ovn_stateless_nat forward
 flush chain ip kube_ovn_stateless_nat postrouting
 
+add rule ip kube_ovn_stateless_nat prerouting iifname "$EXTERNAL_INTERFACE" icmp type echo-reply ip saddr . ip daddr @sl_ha_probe return
 add rule ip kube_ovn_stateless_nat prerouting iifname "$EXTERNAL_INTERFACE" ip daddr vmap @sl_fip_dnat
 add rule ip kube_ovn_stateless_nat prerouting iifname "$EXTERNAL_INTERFACE" meta l4proto . th dport . ip daddr vmap @sl_dnat_in
 add rule ip kube_ovn_stateless_nat prerouting iifname "$VPC_INTERFACE" fib daddr oifname "$EXTERNAL_INTERFACE" ip saddr @sl_notrack_ips notrack
@@ -3112,6 +3190,14 @@ opt=$1
 shift
 case $opt in
     stateless-init) stateless_init "$@" ;;
+    ha-eip-add|ha-public-set|ha-public-clear|ha-public-restore)
+        IFS=, read -r VPC_INTERFACE EXTERNAL_INTERFACE <<< "$1"; shift
+        case $opt in
+            ha-eip-add) ha_eip_add "$@" ;;
+            ha-public-set) ha_public_set "$@" ;;
+            ha-public-clear) ha_public_clear "$@" ;;
+            ha-public-restore) ha_public_restore "$@" ;;
+        esac ;;
     ha-primary-dnat-check) ha_primary_dnat_check "$@" ;;
     ha-primary-dnat-set) ha_primary_dnat_check "$@" && stateless_mirror_set dnat "$@" ;;
     stateless-primary-check) stateless_primary_check "$@" ;;
