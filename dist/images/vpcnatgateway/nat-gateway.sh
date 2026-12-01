@@ -3236,7 +3236,11 @@ shift
 case $opt in
     stateless-init) stateless_init "$@" ;;
     ha-eip-add|ha-public-set|ha-public-clear|ha-public-restore)
-        IFS=, read -r VPC_INTERFACE EXTERNAL_INTERFACE <<< "$1"; shift
+        # Non-primary CNI supplies a LAN,WAN override, just as it does for init.
+        if [[ $1 == *,* ]]; then
+            IFS=, read -r VPC_INTERFACE EXTERNAL_INTERFACE <<< "$1"
+            shift
+        fi
         case $opt in
             ha-eip-add) ha_eip_add "$@" ;;
             ha-public-set) ha_public_set "$@" ;;

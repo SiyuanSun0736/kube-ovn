@@ -120,20 +120,8 @@ func (c *Controller) patchNatHA(g *ovn.VpcNatGateway, status *ovn.NatGatewayHASt
 	return err
 }
 
-// haPublicInterfaces resolves the same interfaces used by the NAT rules.
-func (c *Controller) haPublicInterfaces(g *ovn.VpcNatGateway, p *core.Pod) (string, error) {
-	interfaces, err := c.natGatewayInterfaces(g, p)
-	if err != nil {
-		return "", err
-	}
-	if len(interfaces) == 0 {
-		return "eth0,net1", nil
-	}
-	return interfaces[0], nil
-}
-
 func (c *Controller) haPublicArgs(g *ovn.VpcNatGateway, p *core.Pod, index int) ([]string, error) {
-	ifaces, err := c.haPublicInterfaces(g, p)
+	ifaces, err := c.natGatewayInterfaces(g, p)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +134,7 @@ func (c *Controller) haPublicArgs(g *ovn.VpcNatGateway, p *core.Pod, index int) 
 		return nil, err
 	}
 	nextHop, _ := util.SplitStringIP(sub.Spec.Gateway)
-	return []string{ifaces, strconv.Itoa(index), nextHop, mac, probe}, nil
+	return append(ifaces, strconv.Itoa(index), nextHop, mac, probe), nil
 }
 
 func (c *Controller) programHAPublic(g *ovn.VpcNatGateway, p *core.Pod, m ovn.NatGatewayMember, rule []string) ovn.NatGatewayMember {
@@ -166,7 +154,7 @@ func (c *Controller) programHAPublic(g *ovn.VpcNatGateway, p *core.Pod, m ovn.Na
 }
 
 func (c *Controller) restoreHAPrimary(g *ovn.VpcNatGateway, p *core.Pod, h *ovn.NatGatewayHAStatus) error {
-	ifaces, err := c.haPublicInterfaces(g, p)
+	ifaces, err := c.natGatewayInterfaces(g, p)
 	if err != nil {
 		return err
 	}
@@ -184,7 +172,7 @@ func (c *Controller) restoreHAPrimary(g *ovn.VpcNatGateway, p *core.Pod, h *ovn.
 	if h.IP != "" {
 		address = fmt.Sprintf("%s/%d", h.IP, prefix.Bits())
 	}
-	return c.execNatGwRulesInPods([]*core.Pod{p}, "ha-public-restore", []string{ifaces, address, nextHop})
+	return c.execNatGwRulesInPods([]*core.Pod{p}, "ha-public-restore", append(ifaces, address, nextHop))
 }
 
 func haSpeakerServing(g *ovn.VpcNatGateway, p *core.Pod, h *ovn.NatGatewayHAStatus, m ovn.NatGatewayMember) bool {
@@ -242,11 +230,11 @@ func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.State
 			}
 		}
 		if q != nil && q.Status.Phase == core.PodRunning && q.DeletionTimestamp == nil {
-			ifaces, err := c.haPublicInterfaces(g, q)
+			ifaces, err := c.natGatewayInterfaces(g, q)
 			if err != nil {
 				return false, err
 			}
-			if err := c.execNatGwRulesInPods([]*core.Pod{q}, "ha-public-clear", []string{ifaces, oldHA.IP}); err != nil {
+			if err := c.execNatGwRulesInPods([]*core.Pod{q}, "ha-public-clear", append(ifaces, oldHA.IP)); err != nil {
 				return false, err
 			}
 		}

@@ -75,7 +75,9 @@ configure() {
     shift 3
     peer_index=$(ip -o link show dev "$peer" | cut -d: -f1)
     ip -n "$server" route replace "$vip/32" via "192.0.2.$node"
-    run_gw "$ns" ha-public-set eth0,net1 "$peer_index" 192.0.2.1 "$wan_mac" "$probe" "$@" || return 1
+    local -a interfaces=()
+    if [[ $ns == "$mirror" ]]; then interfaces=(eth0,net1); fi
+    run_gw "$ns" ha-public-set "${interfaces[@]}" "$peer_index" 192.0.2.1 "$wan_mac" "$probe" "$@" || return 1
     ip -n "$ns" -o link show dev net1 | grep -q 'NOARP'
     [[ $(ip -n "$ns" -o -4 addr show dev net1 | awk '{print $4}') == "$vip/32" ]]
     ip -n "$ns" -4 neigh show to 192.0.2.1 dev net1 | grep -Fq "$wan_mac PERMANENT"
@@ -155,7 +157,7 @@ fi
 wan_mac=$valid_wan_mac
 configure "$mirror" pbnet1 3 dnat "$vip" 10.20.0.10 udp 53 8053
 ip netns del "$mirror"
-run_gw "$primary" ha-public-restore eth0,net1 "$vip/24" 192.0.2.1
+run_gw "$primary" ha-public-restore "$vip/24" 192.0.2.1
 [[ $(ip -n "$primary" -o -4 addr show dev net1 | awk '{print $4}') == "$vip/24" ]]
 if ip -n "$primary" -o link show dev net1 | grep -q 'NOARP'; then exit 1; fi
 [[ -z $(ip -n "$primary" -4 neigh show to 192.0.2.1 dev net1 nud permanent) ]]
