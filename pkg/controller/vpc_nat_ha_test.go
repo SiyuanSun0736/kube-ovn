@@ -396,7 +396,7 @@ func TestValidateNATGatewayHAExternalSubnet(t *testing.T) {
 }
 
 func TestNATGatewayHAInventory(t *testing.T) {
-	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Annotations: map[string]string{util.NatGatewayHANeighborMAC: "02:12:34:56:78:90", util.NatGatewayHAProbeIP: "198.51.100.1"}}, Spec: ovn.VpcNatGatewaySpec{Replicas: 2, DataplaneMode: util.NatDataplaneModeStatelessNft, NoDefaultEIP: true, ExternalSubnets: []string{"wan"}}}
+	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Annotations: map[string]string{util.NatGatewayHANeighborMAC: "02:12:34:56:78:90"}}, Spec: ovn.VpcNatGatewaySpec{Replicas: 2, DataplaneMode: util.NatDataplaneModeStatelessNft, NoDefaultEIP: true, ExternalSubnets: []string{"wan"}}}
 	e := &ovn.IptablesEIP{ObjectMeta: metav1.ObjectMeta{Name: "public", Annotations: map[string]string{util.BgpAnnotation: "true"}}, Spec: ovn.IptablesEIPSpec{NatGwDp: "gw", ExternalSubnet: "wan", V4ip: "198.51.100.3"}}
 	i := natGatewayInventory{EIPs: []*ovn.IptablesEIP{e}, DNATs: []*ovn.IptablesDnatRule{{Spec: ovn.IptablesDnatRuleSpec{EIP: "public", InternalIP: "10.0.0.3", ExternalPort: "53", InternalPort: "8053", Protocol: "UDP"}}}}
 	_, rule, err := i.Mapping(g)

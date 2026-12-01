@@ -3,7 +3,6 @@ package util
 import (
 	"fmt"
 	"net"
-	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -15,23 +14,18 @@ import (
 
 const (
 	NatGatewayHANeighborMAC    = "ovn.kubernetes.io/ha-next-hop-mac"
-	NatGatewayHAProbeIP        = "ovn.kubernetes.io/ha-probe-ip"
 	NatGatewayHARoutedEIP      = "ovn.kubernetes.io/ha-routed-eip"
 	NatGatewayHADrainConfirmed = "ovn.kubernetes.io/ha-drain-confirmed"
 	NatGatewayHAARPGuard       = "ovn.kubernetes.io/ha-arp-guard"
 	NatGatewayHAMaxGuardAge    = 35 * time.Second
 )
 
-func NatGatewayHAExternal(g *ovnv1.VpcNatGateway) (string, string, error) {
+func NatGatewayHANextHopMAC(g *ovnv1.VpcNatGateway) (string, error) {
 	mac, err := net.ParseMAC(g.Annotations[NatGatewayHANeighborMAC])
 	if err != nil || len(mac) != 6 || mac[0]&1 != 0 || mac.String() == "00:00:00:00:00:00" {
-		return "", "", fmt.Errorf("gateway %s: %s must be a unicast Ethernet MAC", g.Name, NatGatewayHANeighborMAC)
+		return "", fmt.Errorf("gateway %s: %s must be a unicast Ethernet MAC", g.Name, NatGatewayHANeighborMAC)
 	}
-	probe, err := netip.ParseAddr(g.Annotations[NatGatewayHAProbeIP])
-	if err != nil || !probe.Is4() || !probe.IsGlobalUnicast() {
-		return "", "", fmt.Errorf("gateway %s: %s must be a unicast IPv4 address", g.Name, NatGatewayHAProbeIP)
-	}
-	return mac.String(), probe.String(), nil
+	return mac.String(), nil
 }
 
 // The guard acknowledges a specific container and host veth, not just a Pod name.

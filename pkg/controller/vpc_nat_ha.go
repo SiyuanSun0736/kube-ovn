@@ -110,12 +110,12 @@ func (c *Controller) haPublicArgs(g *ovn.VpcNatGateway, p *core.Pod, index int) 
 	if err != nil {
 		return nil, err
 	}
-	mac, probe, err := util.NatGatewayHAExternal(g)
+	mac, err := util.NatGatewayHANextHopMAC(g)
 	if err != nil {
 		return nil, err
 	}
 	nextHop, _ := util.SplitStringIP(sub.Spec.Gateway)
-	return append(ifaces, strconv.Itoa(index), nextHop, mac, probe), nil
+	return append(ifaces, strconv.Itoa(index), nextHop, mac), nil
 }
 
 func (c *Controller) programHAPublic(g *ovn.VpcNatGateway, p *core.Pod, m ovn.NatGatewayMember, rule []string) ovn.NatGatewayMember {
@@ -128,7 +128,7 @@ func (c *Controller) programHAPublic(g *ovn.VpcNatGateway, p *core.Pod, m ovn.Na
 		err = c.execNatGwRules(p, "ha-public-set", append(args, rule...))
 	}
 	if err != nil {
-		klog.Errorf("HA gateway %s EIP %s Pod %s/%s veth %d public return check failed: %v", g.Name, rule[1], p.Namespace, p.Name, m.Veth, err)
+		klog.Errorf("HA gateway %s EIP %s Pod %s/%s veth %d public mapping setup failed: %v", g.Name, rule[1], p.Namespace, p.Name, m.Veth, err)
 		return ovn.NatGatewayMember{}
 	}
 	return m

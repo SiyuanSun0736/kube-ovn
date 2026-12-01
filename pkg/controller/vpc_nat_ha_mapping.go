@@ -38,7 +38,7 @@ func validateNATGatewayHA(g *ovnv1.VpcNatGateway) error {
 	if g.Spec.DataplaneMode != util.NatDataplaneModeStatelessNft || !g.Spec.NoDefaultEIP || g.Spec.BgpSpeaker.Enabled || g.Spec.QoSPolicy != "" || len(g.Spec.ExternalSubnets) > 1 {
 		return fmt.Errorf("gateway %s: two replicas require stateless-nft, noDefaultEIP, one external network, node BGP and no QoS", g.Name)
 	}
-	_, _, err := util.NatGatewayHAExternal(g)
+	_, err := util.NatGatewayHANextHopMAC(g)
 	return err
 }
 

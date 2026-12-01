@@ -55,10 +55,7 @@ class H(BaseHTTPRequestHandler):
 TCPServer(("10.20.0.10",8080),H).serve_forever()' >"$tmp/http.log" 2>&1 &
 for _ in {1..30}; do if ip netns exec "$client" curl -fsS --noproxy '*' http://10.20.0.10:8080/ >/dev/null; then break; fi; sleep 0.1; done
 request() { ip netns exec "$server" curl -fsS --noproxy '*' --max-time 2 "http://$vip:$1/"; }
-probe=203.0.113.1
-ip -n "$server" addr add "$probe/32" dev lo
-# The test router sends each probe reply directly back to its originating MAC.
-# Use explicit neighbours/routes here to model the reflector and TC ingress.
+# Deliver ingress traffic directly to the selected member MAC.
 for i in 2 3; do
     peer=panet1
     ns=$primary
@@ -77,7 +74,7 @@ configure() {
     ip -n "$server" route replace "$vip/32" via "192.0.2.$node"
     local -a interfaces=()
     if [[ $ns == "$mirror" ]]; then interfaces=(eth0,net1); fi
-    run_gw "$ns" ha-public-set "${interfaces[@]}" "$peer_index" 192.0.2.1 "$wan_mac" "$probe" "$@" || return 1
+    run_gw "$ns" ha-public-set "${interfaces[@]}" "$peer_index" 192.0.2.1 "$wan_mac" "$@" || return 1
     ip -n "$ns" -o link show dev net1 | grep -q 'NOARP'
     [[ $(ip -n "$ns" -o -4 addr show dev net1 | awk '{print $4}') == "$vip/32" ]]
     ip -n "$ns" -4 neigh show to 192.0.2.1 dev net1 | grep -Fq "$wan_mac PERMANENT"
@@ -105,6 +102,7 @@ for mode in fip dnat; do
     # Handles stay stable on a health check. An out-of-band edit forces repair.
     table=(ip netns exec "$mirror" nft -a list table ip kube_ovn_stateless_mirror)
     before=$("${table[@]}")
+    grep -Fq "iifname \"eth0\" ip daddr $vip drop" <<< "$before"
     configure "$mirror" pbnet1 3 "${rule[@]}"
     [[ $("${table[@]}") == "$before" ]]
     ip netns exec "$mirror" nft flush chain ip kube_ovn_stateless_mirror pre
@@ -149,20 +147,11 @@ s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(2);s.sendto(b"tes
 # The gateway veth's ingress guard should count and drop the resulting request.
 ip -n "$mirror" link set dev net1 arp on
 ip -n "$mirror" neigh flush to 192.0.2.1 dev net1 nud permanent
-if ip netns exec "$mirror" timeout 2 ping -n -c 1 -I "$vip" "$probe" >/dev/null; then
+if ip netns exec "$mirror" timeout 2 ping -n -c 1 -I "$vip" 192.0.2.1 >/dev/null; then
     echo 'the public path unexpectedly resolved a dynamic neighbour' >&2
     exit 1
 fi
 tc -s filter show dev pbnet1 ingress protocol arp | grep -Eq 'Sent [1-9][0-9]* bytes'
-# Confirm that loss of the external path makes the actual namespace check fail.
-valid_wan_mac=$wan_mac
-wan_mac=02:00:00:af:00:01
-if configure "$mirror" pbnet1 3 dnat "$vip" 10.20.0.10 udp 53 8053; then
-    echo 'invalid permanent neighbour passed the return-path check' >&2
-    exit 1
-fi
-wan_mac=$valid_wan_mac
-configure "$mirror" pbnet1 3 dnat "$vip" 10.20.0.10 udp 53 8053
 ip netns del "$mirror"
 run_gw "$primary" ha-public-restore "$vip/24" 192.0.2.1
 [[ $(ip -n "$primary" -o -4 addr show dev net1 | awk '{print $4}') == "$vip/24" ]]
