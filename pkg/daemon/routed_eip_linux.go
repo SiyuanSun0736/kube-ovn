@@ -134,11 +134,15 @@ func (c *Controller) publishRoutedHealth(local map[string]*corev1.Pod, health ma
 		vips := health[p]
 		slices.Sort(vips)
 		value := util.RoutedVIPHealthValue(p, vips, observed)
-		if p.Annotations[util.RoutedVIPHealthAnnotation] == value {
+		legacy := strings.Join(append([]string{string(p.UID)}, vips...), " ")
+		if p.Annotations[util.RoutedVIPHealthAnnotation] == value && p.Annotations[util.LegacyRoutedVIPHealthAnnotation] == legacy {
 			continue
 		}
 		// The immutable UID precondition prevents an old observation from overwriting a replacement Pod's lease.
-		data, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": p.UID, "annotations": map[string]string{util.RoutedVIPHealthAnnotation: value}}})
+		data, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": p.UID, "annotations": map[string]string{
+			util.LegacyRoutedVIPHealthAnnotation: legacy,
+			util.RoutedVIPHealthAnnotation:       value,
+		}}})
 		if err == nil {
 			_, err = c.config.KubeClient.CoreV1().Pods(p.Namespace).Patch(context.Background(), p.Name, types.MergePatchType, data, metav1.PatchOptions{})
 		}

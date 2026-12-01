@@ -52,8 +52,10 @@ func IsRoutedGatewayMember(pod *corev1.Pod) bool {
 // A positive WAN health observation is a lease, not a permanent grant. Both
 // consumers expire it even if the daemon stops or cannot write the API.
 const (
-	RoutedVIPHealthAnnotation = "ovn.kubernetes.io/routed-vip-health"
-	routedHealthLifetime      = 30 * time.Second
+	// Legacy readers expect UID followed only by VIPs. Never parse this key as a lease.
+	LegacyRoutedVIPHealthAnnotation = "ovn.kubernetes.io/routed-vip-health"
+	RoutedVIPHealthAnnotation       = "ovn.kubernetes.io/routed-vip-health-v2"
+	routedHealthLifetime            = 30 * time.Second
 )
 
 func routedHealthFields(raw, uid string, now time.Time) ([]string, time.Duration) {
