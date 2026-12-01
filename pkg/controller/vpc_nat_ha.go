@@ -14,7 +14,6 @@ import (
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -22,24 +21,6 @@ import (
 	ovn "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
-
-func (c *Controller) natHAInventory() (*util.NATGatewayInventory, error) {
-	var i util.NATGatewayInventory
-	var err error
-	if i.EIPs, err = c.iptablesEipsLister.List(labels.Everything()); err != nil {
-		return nil, err
-	}
-	if i.FIPs, err = c.iptablesFipsLister.List(labels.Everything()); err != nil {
-		return nil, err
-	}
-	if i.DNATs, err = c.iptablesDnatRulesLister.List(labels.Everything()); err != nil {
-		return nil, err
-	}
-	if i.SNATs, err = c.iptablesSnatRulesLister.List(labels.Everything()); err != nil {
-		return nil, err
-	}
-	return &i, nil
-}
 
 func (c *Controller) haMapping(g *ovn.VpcNatGateway) (*ovn.IptablesEIP, []string, error) {
 	sub, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(g.Spec.ExternalSubnets))
@@ -49,7 +30,7 @@ func (c *Controller) haMapping(g *ovn.VpcNatGateway) (*ovn.IptablesEIP, []string
 	if c.netAttachLister == nil {
 		return nil, nil, fmt.Errorf("gateway %s: NAD informer unavailable", g.Name)
 	}
-	if err := util.ValidateNATGatewayHAExternalSubnet(g.Name, sub); err != nil {
+	if err := validateNATGatewayHAExternalSubnet(g.Name, sub); err != nil {
 		return nil, nil, err
 	}
 	ns, name, err := c.getExternalSubnetNad(g)
@@ -79,7 +60,7 @@ func (c *Controller) haMapping(g *ovn.VpcNatGateway) (*ovn.IptablesEIP, []string
 			return nil, nil, fmt.Errorf("gateway %s: external subnet %s requires an IPv4 next hop", g.Name, sub.Name)
 		}
 	}
-	i, err := c.natHAInventory()
+	i, err := c.natHAInventory(g.Name)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -175,6 +156,10 @@ func (c *Controller) restoreHAPrimary(g *ovn.VpcNatGateway, p *core.Pod, h *ovn.
 	return c.execNatGwRulesInPods([]*core.Pod{p}, "ha-public-restore", append(ifaces, address, nextHop))
 }
 
+func haRouteToken(g *ovn.VpcNatGateway, h *ovn.NatGatewayHAStatus) string {
+	return fmt.Sprintf("%s/%d/%s/%s/%s/%d", g.UID, g.Generation, h.EIPUID, h.Mapping, h.Secondary.Instance, h.Secondary.Veth)
+}
+
 func haSpeakerServing(g *ovn.VpcNatGateway, p *core.Pod, h *ovn.NatGatewayHAStatus, m ovn.NatGatewayMember) bool {
 	return m.Instance != "" && util.NatGatewayMemberInstance(g.Name, p) == m.Instance &&
 		(m.Veth == 0 || util.NatGatewayGuardIndex(p, time.Now()) == m.Veth) &&
@@ -264,7 +249,21 @@ func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.State
 	}
 	shrinking := g.Spec.Replicas != 2
 	primaryServing := haSpeakerServing(g, p, h, h.Primary)
-	h.Draining = shrinking && (len(rule) == 0 || primaryServing) && validationErr == nil
+	var vpc *ovn.Vpc
+	primaryReturn := false
+	if len(rule) > 0 {
+		vpc, err = c.vpcsLister.Get(g.Spec.Vpc)
+		if err != nil {
+			return false, err
+		}
+		if primaryServing {
+			primaryReturn, err = c.haReturnReady(vpc, h.EIP, h.Primary, p)
+			if err != nil {
+				return false, err
+			}
+		}
+	}
+	h.Draining = shrinking && (len(rule) == 0 || primaryReturn) && validationErr == nil
 	if h.Draining {
 		h.DrainID = g.ResourceVersion
 		if prev := g.Status.HA; prev != nil && prev.Draining && prev.EIPUID == h.EIPUID && prev.Mapping == h.Mapping && prev.Primary == h.Primary {
@@ -284,21 +283,35 @@ func (c *Controller) reconcileNatHAMembers(g *ovn.VpcNatGateway, old *apps.State
 		}
 	}
 	secondaryServing := haSpeakerServing(g, q, h, h.Secondary)
-	if !shrinking && !h.Routed && secondaryServing && g.Annotations[util.NatGatewayHARoutedEIP] == h.IP {
+	secondaryReturn := false
+	if secondaryServing && vpc != nil {
+		secondaryReturn, err = c.haReturnReady(vpc, h.EIP, h.Secondary, q)
+		if err != nil {
+			return false, err
+		}
+	}
+	if !shrinking && secondaryReturn {
+		h.RouteID = haRouteToken(g, h)
+	}
+	routeConfirmed := h.RouteID != "" && g.Annotations[util.NatGatewayHARoutedEIP] == h.RouteID
+	if !h.Routed && routeConfirmed {
 		// Allow the primary guard to be installed only once the other node is
 		// forwarding and the network operator has checked the upstream FIB.
 		h.Routed = true
 	}
 
 	if h.Reason == "" {
+		needsReplacement := secondaryReturn && p != nil && p.DeletionTimestamp == nil && !hasGatewayBFDPeer(p, natGatewayBFDPeer(vpc))
 		switch {
 		case h.Draining:
 			h.Reason = "Draining"
 		case len(rule) == 0:
 			h.Reason = "WaitingForExclusiveMapping"
-		case !h.Routed && secondaryServing:
+		case !shrinking && secondaryReturn && (!h.Routed || (needsReplacement && !routeConfirmed)):
 			h.Reason = "WaitingForUpstreamRoute"
-		case !primaryServing || !secondaryServing || h.Primary.Veth == 0:
+		case routeConfirmed && needsReplacement && h.Primary.Instance != "":
+			h.Reason = "WaitingForPrimaryBFDReplacement"
+		case !primaryReturn || !secondaryReturn || h.Primary.Veth == 0:
 			h.Reason = "Degraded"
 		default:
 			h.Reason = "Ready"

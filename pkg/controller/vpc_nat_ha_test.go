@@ -366,3 +366,130 @@ func TestHAStatelessPolicyUpdatesBFDReferences(t *testing.T) {
 	fc.mockOvnClient.EXPECT().DeleteBFD("bfd-a").Return(nil)
 	require.NoError(t, c.pruneNatHABFD(vpc, map[string]string{"10.0.0.3": "bfd-b"}))
 }
+
+func TestValidateNATGatewayHAExternalSubnet(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		vlan     string
+		provider string
+		macvlan  string
+		valid    bool
+	}{
+		{name: "OVN VLAN", vlan: "public", provider: "wan.default.ovn", valid: true},
+		{name: "no VLAN", provider: "wan.default.ovn"},
+		{name: "non-OVN attachment", vlan: "public", provider: "wan.default"},
+		{name: "macvlan", vlan: "public", provider: "wan.default.ovn", macvlan: "eth1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subnet := &ovn.Subnet{
+				ObjectMeta: metav1.ObjectMeta{Name: "wan", Annotations: map[string]string{util.NadMacvlanMasterAnnotation: tc.macvlan}},
+				Spec:       ovn.SubnetSpec{Vlan: tc.vlan, Provider: tc.provider},
+			}
+			err := validateNATGatewayHAExternalSubnet("gw", subnet)
+			if tc.valid {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "gateway gw: external subnet wan")
+		})
+	}
+}
+
+func TestNATGatewayHAInventory(t *testing.T) {
+	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Annotations: map[string]string{util.NatGatewayHANeighborMAC: "02:12:34:56:78:90", util.NatGatewayHAProbeIP: "198.51.100.1"}}, Spec: ovn.VpcNatGatewaySpec{Replicas: 2, DataplaneMode: util.NatDataplaneModeStatelessNft, NoDefaultEIP: true, ExternalSubnets: []string{"wan"}}}
+	e := &ovn.IptablesEIP{ObjectMeta: metav1.ObjectMeta{Name: "public", Annotations: map[string]string{util.BgpAnnotation: "true"}}, Spec: ovn.IptablesEIPSpec{NatGwDp: "gw", ExternalSubnet: "wan", V4ip: "198.51.100.3"}}
+	i := natGatewayInventory{EIPs: []*ovn.IptablesEIP{e}, DNATs: []*ovn.IptablesDnatRule{{Spec: ovn.IptablesDnatRuleSpec{EIP: "public", InternalIP: "10.0.0.3", ExternalPort: "53", InternalPort: "8053", Protocol: "UDP"}}}}
+	_, rule, err := i.Mapping(g)
+	require.NoError(t, err)
+	require.Equal(t, []string{"dnat", e.Spec.V4ip, "10.0.0.3", "udp", "53", "8053"}, rule)
+	i.SNATs = []*ovn.IptablesSnatRule{{Spec: ovn.IptablesSnatRuleSpec{EIP: e.Name, InternalCIDR: "10.0.0.3/32"}}}
+	_, _, err = i.Mapping(g)
+	require.ErrorContains(t, err, "SNAT")
+	i.SNATs = nil
+	i.FIPs = []*ovn.IptablesFIPRule{{Spec: ovn.IptablesFIPRuleSpec{EIP: e.Name, InternalIP: "10.0.0.4"}}}
+	_, _, err = i.Mapping(g)
+	require.Error(t, err)
+	i.DNATs = nil
+	_, rule, err = i.Mapping(g)
+	require.NoError(t, err)
+	require.Equal(t, "fip", rule[0])
+	e.Spec.QoSPolicy = "limit"
+	_, _, err = i.Mapping(g)
+	require.Error(t, err)
+}
+
+func TestHARouteConfirmationIdentity(t *testing.T) {
+	g := fakeGw("ha")
+	g.Generation = 1
+	h := &ovn.NatGatewayHAStatus{EIPUID: "eip", IP: "192.0.2.1", Mapping: "fip,192.0.2.1,10.0.0.8", Secondary: ovn.NatGatewayMember{Instance: "pod/container", Veth: 72}}
+	token := haRouteToken(g, h)
+	require.NotEqual(t, h.IP, token)
+	g.ResourceVersion = "new-status-version"
+	require.Equal(t, token, haRouteToken(g, h))
+	g.Generation += 2
+	require.NotEqual(t, token, haRouteToken(g, h))
+	g.Generation -= 2
+	for _, change := range []func(*ovn.NatGatewayHAStatus){func(h *ovn.NatGatewayHAStatus) { h.EIPUID = "replacement" }, func(h *ovn.NatGatewayHAStatus) { h.Secondary.Instance = "rescheduled/container" }, func(h *ovn.NatGatewayHAStatus) { h.Secondary.Veth++ }, func(h *ovn.NatGatewayHAStatus) { h.Mapping = "new" }} {
+		modified := *h
+		change(&modified)
+		require.NotEqual(t, token, haRouteToken(g, &modified))
+	}
+}
+
+func TestHAReturnReady(t *testing.T) {
+	const peer = "10.0.0.254"
+	member := ovn.NatGatewayMember{LanIP: "10.0.0.3"}
+	owner := map[string]string{natHABFDOwner: "tenant"}
+	for _, tc := range []struct {
+		name                   string
+		sidecar, up, installed bool
+		want                   bool
+	}{
+		{"old primary", false, true, true, false}, {"BFD down", true, false, true, false}, {"policy missing session", true, true, false, false}, {"ready", true, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{})
+			require.NoError(t, err)
+			vpc := &ovn.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}, Spec: ovn.VpcSpec{BFDPort: &ovn.BFDPort{Enabled: true, IP: peer}, PolicyRoutes: []*ovn.PolicyRoute{{StatelessEIP: "e", Priority: 100, Match: "ip4"}}}, Status: ovn.VpcStatus{BFDPort: ovn.BFDPortStatus{Name: "bfd", IP: peer}}}
+			pod := &core.Pod{}
+			if tc.sidecar {
+				pod.Spec.Containers = []core.Container{vpcEgressGatewayContainerBFDD("test", peer, 1000, 1000, 3)}
+				status := ovnnb.BFDStatusDown
+				if tc.up {
+					status = ovnnb.BFDStatusUp
+				}
+				fc.mockOvnClient.EXPECT().ListBFDs("bfd", member.LanIP).Return([]ovnnb.BFD{{UUID: "bfd-id", ExternalIDs: owner, Status: &status}}, nil)
+				if tc.up {
+					policy := &ovnnb.LogicalRouterPolicy{Priority: 100, Match: "ip4", Action: "reroute", Nexthops: []string{member.LanIP}}
+					if tc.installed {
+						policy.BFDSessions = []string{"bfd-id"}
+					}
+					fc.mockOvnClient.EXPECT().ListLogicalRouterPolicies("tenant", -1, owner, false).Return([]*ovnnb.LogicalRouterPolicy{policy}, nil)
+				}
+			}
+			ready, err := fc.fakeController.haReturnReady(vpc, "e", member, pod)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ready)
+		})
+	}
+}
+
+func TestHAInventorySelectsGatewayAndEIP(t *testing.T) {
+	d := &ovn.IptablesDnatRule{ObjectMeta: metav1.ObjectMeta{Name: "svc", Labels: map[string]string{util.VpcNatGatewayNameLabel: "a"}}, Spec: ovn.IptablesDnatRuleSpec{EIP: "e", ClusterIP: "10.0.0.3"}}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		IptablesEIPs: []*ovn.IptablesEIP{
+			{ObjectMeta: metav1.ObjectMeta{Name: "e"}, Spec: ovn.IptablesEIPSpec{NatGwDp: "a"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "other"}, Spec: ovn.IptablesEIPSpec{NatGwDp: "b"}},
+		},
+		IptablesDnatRules: []*ovn.IptablesDnatRule{d},
+		IptablesSnatRules: []*ovn.IptablesSnatRule{{ObjectMeta: metav1.ObjectMeta{Name: "old"}, Status: ovn.IptablesSnatRuleStatus{NatGwDp: "a"}}},
+		IptablesFIPs:      []*ovn.IptablesFIPRule{{ObjectMeta: metav1.ObjectMeta{Name: "other"}, Spec: ovn.IptablesFIPRuleSpec{EIP: "other"}}},
+	})
+	require.NoError(t, err)
+	inv, err := fc.fakeController.natHAInventory("a")
+	require.NoError(t, err)
+	require.Len(t, inv.EIPs, 1)
+	require.Len(t, inv.SNATs, 1)
+	require.Len(t, inv.DNATs, 1)
+	require.Empty(t, inv.FIPs)
+}

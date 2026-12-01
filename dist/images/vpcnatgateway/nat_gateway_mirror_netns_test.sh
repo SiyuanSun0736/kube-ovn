@@ -102,6 +102,13 @@ for mode in fip dnat; do
     mirror_dnat=$(ip netns exec "$mirror" iptables -t nat -S SHARED_DNAT)
     configure "$primary" panet1 2 "${rule[@]}"
     configure "$mirror" pbnet1 3 "${rule[@]}"
+    # Handles stay stable on a health check. An out-of-band edit forces repair.
+    table=(ip netns exec "$mirror" nft -a list table ip kube_ovn_stateless_mirror)
+    before=$("${table[@]}")
+    configure "$mirror" pbnet1 3 "${rule[@]}"
+    [[ $("${table[@]}") == "$before" ]]
+    ip netns exec "$mirror" nft flush chain ip kube_ovn_stateless_mirror pre
+    configure "$mirror" pbnet1 3 "${rule[@]}"
     # HA programming keeps the primary's rollback rule and leaves the mirror's chain empty.
     [[ $(ip netns exec "$primary" iptables -t nat -S SHARED_DNAT) == "$primary_dnat" ]]
     [[ $(ip netns exec "$mirror" iptables -t nat -S SHARED_DNAT) == "$mirror_dnat" ]]

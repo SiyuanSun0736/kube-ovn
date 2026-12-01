@@ -263,7 +263,7 @@ notrack 绕过了 conntrack defrag，UDP 大包分片中除首片外的报文不
 
 `VpcNatGateway.spec.replicas` 默认 `1`。双副本使用同一个 `natGwDp` 管理 IPv4 FIP 或独占 TCP/UDP DNAT，每个网关只绑定一个业务 EIP。两个 Pod 强制跨节点，分别分配 LAN IP 和公网 veth MAC。两端在 `net1` 绑定同一个 `/32`，通过宿主 veth 的 TC 入口过滤器阻断 ARP，再关闭 `net1` ARP。状态化 SNAT、共享 DNAT、ClusterIP、会话亲和、EIP QoS 和 Hairpin 属于单副本场景。
 
-升级 CRD、Controller、Webhook、两节点 Speaker 和网关镜像。外部网络使用启用了 `disableIPAM: true` 的 Kube-OVN `.ovn` Underlay veth-pair NAD，IPv4 下一跳取外部 Subnet 的 `spec.gateway`。两节点 Speaker 使用 `--node-route-eip-mode` 和 TC BPF redirect，并各自选择公网 VLAN 上的节点地址作为 BGP 下一跳。上联允许两个节点的业务 EIP 源流量并启用 ECMP。业务 `/32` 只经上联路由交付，应从 OVN 和宿主机的代理 ARP 配置中排除。
+升级 CRD、Controller、两节点 Speaker 和网关镜像。外部网络使用启用了 `disableIPAM: true` 的 Kube-OVN `.ovn` Underlay veth-pair NAD，IPv4 下一跳取外部 Subnet 的 `spec.gateway`。两节点 Speaker 使用 `--node-route-eip-mode` 和 TC BPF redirect，并各自选择公网 VLAN 上的节点地址作为 BGP 下一跳。上联允许两个节点的业务 EIP 源流量并启用 ECMP。业务 `/32` 只经上联路由交付，应从 OVN 和宿主机的代理 ARP 配置中排除。
 
 部署侧负责配置公网 VLAN、NAD、Speaker 参数、上联下一跳和探测端点，以及 VPC 的 BFD 端口地址。Kube-OVN 按当前 Pod 实例配置和探测数据面，并维护 LAN BFD 会话。扩缩容时由操作员或部署编排读取上联实际 FIB，再回填本次切换的确认 annotation。
 
@@ -292,6 +292,6 @@ spec:
 
 EIP 需要 BGP 宣告 annotation，`externalSubnet` 与网关一致。FIP 的回程策略无需匹配端口。`ha-probe-ip` 是专用 ICMP 探测端点。探测请求从业务 EIP 发出，经 `net1` 的永久邻居和 `onlink` 默认路由发送。端点需把 echo reply 直接送回请求端 `net1` 的 MAC，以便成员在发布 BGP 前验证自己的公网回程。端点地址应专用于探测，其 echo reply 会交给网关本地 socket。上联 MAC 变化时更新 `ha-next-hop-mac`，Controller 会重配两个 Pod 的邻居并重新探测。配置检查或探测失败的成员退出 BGP 和 OVN 回程。OVN 在没有可用成员时丢弃 `statelessEIP` 策略命中的回包。双副本自动启用 LAN BFD，要求 VPC 配置 IPv4 `bfdPort`。Controller 等待端口就绪，为两个 Pod 配置 `bfdd`，并给每个 OVN 回程下一跳关联 BFD 会话。
 
-扩容前确认现有 `-0` 也使用无默认公网地址的 NAD。扩容期间 `-0` 保留 LAN IP，`-1` 就绪后先接流。`status.ha.reason` 显示 `WaitingForUpstreamRoute` 时，在上联实际 FIB 确认该 `/32` 已使用 `-1` 所在节点作为下一跳，再把网关的 `ovn.kubernetes.io/ha-routed-eip` 设为当前业务 EIP。Controller 随后切换 `-0`，两端接流后状态变为 `Ready`。从零创建双副本网关时直接使用路由模式。
+扩容前确认现有 `-0` 也使用无默认公网地址的 NAD。扩容期间 `-0` 保留 LAN IP，`-1` 就绪后先接流。`status.ha.reason` 显示 `WaitingForUpstreamRoute` 时，在上联实际 FIB 确认该 `/32` 已使用 `-1` 所在节点作为下一跳，再把网关的 `ovn.kubernetes.io/ha-routed-eip` 设为当前 `status.ha.routeID`。Controller 随后切换 `-0`，若旧 `-0` 缺少当前 BFD sidecar，`WaitingForPrimaryBFDReplacement` 表示可由部署侧替换它。两个成员的公网路径和该 EIP 所有 OVN 回程策略均就绪、BFD 会话均为 `up` 后，状态变为 `Ready`。从零创建双副本网关时直接使用路由模式。
 
 缩容设为 `replicas: 1`。Controller 等待 `-0` 接流和 `-1` 从 BGP、OVN 回程退出。确认上联 FIB 已移除 `-1` 的节点下一跳后，将 `ovn.kubernetes.io/ha-drain-confirmed` 设为当前 `status.ha.drainID`。随后 Controller 删除 `-1`，恢复 `-0` 的地址前缀和 ARP。扩缩容保留 StatefulSet `OnDelete` 策略，更新网关镜像时逐个替换 Pod，并在替换下一实例前等待另一端恢复接流。

@@ -226,6 +226,7 @@ spec:
                     ip: {type: string}
                     mapping: {type: string}
                     reason: {type: string}
+                    routeID: {type: string}
                     drainID: {type: string}
                     draining: {type: boolean}
                     routed: {type: boolean}

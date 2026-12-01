@@ -2597,13 +2597,16 @@ function ha_eip_add() {
     stateless_ipv4 "$vip" && stateless_ipv4 "$next_hop" && stateless_ipv4 "$probe" || return 1
     [[ $probe != "$vip" && $next_hop != "$vip" ]] || return 1
     [[ $(ip -o link show dev "$EXTERNAL_INTERFACE" | sed -n 's/^[0-9]*: [^@]*@if\([0-9]*\):.*/\1/p') == "$peer" ]] || return 1
-    ip link set dev "$EXTERNAL_INTERFACE" arp off || return 1
+    ha_arp_disabled || ip link set dev "$EXTERNAL_INTERFACE" arp off || return 1
     for current in $(ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk -v vip="$vip" '$4 ~ /\// { split($4,a,"/"); if(a[1]==vip && a[2]!=32) print $4 }'); do
         ip -4 addr del "$current" dev "$EXTERNAL_INTERFACE" || return 1
     done
-    ip -4 addr replace "$vip/32" dev "$EXTERNAL_INTERFACE" || return 1
-    ip -4 neigh replace "$next_hop" lladdr "$mac" dev "$EXTERNAL_INTERFACE" nud permanent || return 1
-    ip -4 route replace default via "$next_hop" dev "$EXTERNAL_INTERFACE" onlink || return 1
+    ip -4 -o addr show dev "$EXTERNAL_INTERFACE" | awk '{print $4}' | grep -Fxq "$vip/32" ||
+        ip -4 addr replace "$vip/32" dev "$EXTERNAL_INTERFACE" || return 1
+    ip -4 neigh show to "$next_hop" dev "$EXTERNAL_INTERFACE" nud permanent | grep -Fq "lladdr $mac PERMANENT" ||
+        ip -4 neigh replace "$next_hop" lladdr "$mac" dev "$EXTERNAL_INTERFACE" nud permanent || return 1
+    ip -4 route show default dev "$EXTERNAL_INTERFACE" | awk -v gw="$next_hop" '$1=="default" && $2=="via" && $3==gw && $4=="onlink" {found=1} END {exit !found}' ||
+        ip -4 route replace default via "$next_hop" dev "$EXTERNAL_INTERFACE" onlink || return 1
     ip -4 route get "$probe" from "$vip" | grep -Fq "via $next_hop dev $EXTERNAL_INTERFACE " || return 1
 }
 
@@ -2616,7 +2619,9 @@ function ha_public_set() {
     # Both the HA rules and the primary's legacy FIP need to let that echo reply
     # reach the local socket, without exempting any application traffic.
     skip_probe="ip saddr $probe ip daddr $vip icmp type echo-reply return"
-    if nft list set ip kube_ovn_stateless_nat sl_ha_probe >/dev/null 2>&1; then
+    local probe_set
+    if probe_set=$(nft -nn list set ip kube_ovn_stateless_nat sl_ha_probe 2>/dev/null) &&
+        ! grep -Fq "elements = { $probe . $vip }" <<< "$probe_set"; then
         nft -f - <<NFT || return 1
 flush set ip kube_ovn_stateless_nat sl_ha_probe
 add element ip kube_ovn_stateless_nat sl_ha_probe { $probe . $vip }
@@ -2725,7 +2730,17 @@ function stateless_mirror_set() {
             "add rule ip $tbl post iifname \"$VPC_INTERFACE\" oifname \"$EXTERNAL_INTERFACE\" ct state untracked ip saddr $backend $(stateless_rewrite s "$vip")"
         )
     fi
-    nft_transaction "${cmds[@]}"
+    # Check both the desired transaction and the live table. A flushed chain or a
+    # changed mapping invalidates the snapshot even when the Pod is unchanged.
+    local snapshot="${NAT_GW_ENV_FILE}.mirror" desired live
+    desired=$(printf '%s\n' "${cmds[@]}" | sha256sum) || return 1
+    if [[ -f $snapshot ]] && live=$(nft -nn list table ip "$tbl" 2>/dev/null) &&
+        [[ $(<"$snapshot") == "$desired"$'\n'"$live" ]]; then
+        return 0
+    fi
+    nft_transaction "${cmds[@]}" || return 1
+    live=$(nft -nn list table ip "$tbl") || return 1
+    printf '%s\n%s\n' "$desired" "$live" > "$snapshot"
 }
 
 # Confirm that the primary's current namespace holds both directions of this mapping.
@@ -3251,9 +3266,6 @@ case $opt in
     ha-primary-dnat-set) ha_primary_dnat_check "$@" && stateless_mirror_set dnat "$@" ;;
     stateless-primary-check)
         [[ $# == 3 && $1 == fip ]] && ha_primary_fip_check "$2" "$3" ;;
-    stateless-mirror-set-ifaces)
-        IFS=, read -r VPC_INTERFACE EXTERNAL_INTERFACE <<< "$1"; shift
-        stateless_mirror_set "$@" ;;
     stateless-mirror-set) stateless_mirror_set "$@" ;;
     stateless-fip-add) stateless_fip_add "$@" ;;
     stateless-fip-del) stateless_fip_del "$@" ;;

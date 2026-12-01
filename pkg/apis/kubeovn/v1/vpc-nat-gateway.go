@@ -156,6 +156,7 @@ type NatGatewayMember struct {
 
 // NatGatewayHAStatus is independently patched; empty fields explicitly revoke old credentials.
 type NatGatewayHAStatus struct {
+	RouteID           string           `json:"routeID"`
 	Routed            bool             `json:"routed"`
 	DrainID           string           `json:"drainID"`
 	EIP               string           `json:"eip"`

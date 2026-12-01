@@ -263,6 +263,10 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	iptablesFipInformer := kubeovnInformerFactory.Kubeovn().V1().IptablesFIPRules()
 	iptablesDnatRuleInformer := kubeovnInformerFactory.Kubeovn().V1().IptablesDnatRules()
 	iptablesSnatRuleInformer := kubeovnInformerFactory.Kubeovn().V1().IptablesSnatRules()
+	haStores, err := registerNatHAIndexes(iptablesEipInformer.Informer(), iptablesFipInformer.Informer(), iptablesDnatRuleInformer.Informer(), iptablesSnatRuleInformer.Informer())
+	if err != nil {
+		return nil, err
+	}
 	vlanInformer := kubeovnInformerFactory.Kubeovn().V1().Vlans()
 
 	fakeInformers := &fakeControllerInformers{
@@ -303,6 +307,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		netAttachSynced:         alwaysReady,
 		vpcNatGatewayLister:     vpcNatGwInformer.Lister(),
 		qosPoliciesLister:       qosPolicyInformer.Lister(),
+		natHAStores:             haStores,
 		iptablesEipsLister:      iptablesEipInformer.Lister(),
 		iptablesFipsLister:      iptablesFipInformer.Lister(),
 		iptablesDnatRulesLister: iptablesDnatRuleInformer.Lister(),

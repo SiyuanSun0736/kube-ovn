@@ -37,10 +37,7 @@ func natGatewayBFDPeer(vpc *ovnv1.Vpc) string {
 const natHABFDOwner = "natgw-ha-vpc"
 
 func (c *Controller) bfdGatewayHop(vpc *ovnv1.Vpc, gw *ovnv1.VpcNatGateway, p *corev1.Pod, lan string, sessions map[string]string) (string, error) {
-	peer := natGatewayBFDPeer(vpc)
-	if peer == "" || !slices.ContainsFunc(p.Spec.Containers, func(ct corev1.Container) bool {
-		return ct.Name == "bfdd" && slices.ContainsFunc(ct.Env, func(ev corev1.EnvVar) bool { return ev.Name == "BFD_PEER_IPS" && ev.Value == peer })
-	}) {
+	if !hasGatewayBFDPeer(p, natGatewayBFDPeer(vpc)) {
 		return "", nil
 	}
 	if sessions[lan] == "" {
@@ -149,4 +146,44 @@ func (c *Controller) pruneNatHABFD(vpc string, used map[string]string) error {
 		}
 	}
 	return nil
+}
+
+func hasGatewayBFDPeer(p *corev1.Pod, peer string) bool {
+	return peer != "" && p != nil && slices.ContainsFunc(p.Spec.Containers, func(ct corev1.Container) bool {
+		return ct.Name == "bfdd" && slices.Contains(ct.Env, corev1.EnvVar{Name: "BFD_PEER_IPS", Value: peer})
+	})
+}
+
+// A member can carry the return path once every policy for this EIP references its live BFD session.
+func (c *Controller) haReturnReady(vpc *ovnv1.Vpc, eip string, member ovnv1.NatGatewayMember, pod *corev1.Pod) (bool, error) {
+	if !hasGatewayBFDPeer(pod, natGatewayBFDPeer(vpc)) || member.LanIP == "" {
+		return false, nil
+	}
+	rows, err := c.OVNNbClient.ListBFDs(vpc.Status.BFDPort.Name, member.LanIP)
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		if row.Status == nil || *row.Status != ovnnb.BFDStatusUp || row.ExternalIDs[natHABFDOwner] != vpc.Name {
+			continue
+		}
+		policies, err := c.OVNNbClient.ListLogicalRouterPolicies(vpc.Name, -1, map[string]string{natHABFDOwner: vpc.Name}, false)
+		if err != nil {
+			return false, err
+		}
+		found := false
+		for _, r := range vpc.Spec.PolicyRoutes {
+			if r.StatelessEIP != eip {
+				continue
+			}
+			found = true
+			if !slices.ContainsFunc(policies, func(policy *ovnnb.LogicalRouterPolicy) bool {
+				return policy.Priority == r.Priority && policy.Match == r.Match && policy.Action == string(ovnv1.PolicyRouteActionReroute) && slices.Contains(policy.Nexthops, member.LanIP) && slices.Contains(policy.BFDSessions, row.UUID)
+			}) {
+				return false, nil
+			}
+		}
+		return found, nil
+	}
+	return false, nil
 }

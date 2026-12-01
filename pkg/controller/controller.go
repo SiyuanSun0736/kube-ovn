@@ -208,6 +208,7 @@ type Controller struct {
 	updateVirtualParentsQueue workqueue.TypedRateLimitingInterface[string]
 	delVirtualIPQueue         workqueue.TypedRateLimitingInterface[*kubeovnv1.Vip]
 
+	natHAStores            []cache.Indexer
 	iptablesEipsLister     kubeovnlister.IptablesEIPLister
 	iptablesEipSynced      cache.InformerSynced
 	addIptablesEipQueue    workqueue.TypedRateLimitingInterface[string]
@@ -476,6 +477,10 @@ func Run(ctx context.Context, config *Configuration) {
 	iptablesFipInformer := kubeovnInformerFactory.Kubeovn().V1().IptablesFIPRules()
 	iptablesDnatRuleInformer := kubeovnInformerFactory.Kubeovn().V1().IptablesDnatRules()
 	iptablesSnatRuleInformer := kubeovnInformerFactory.Kubeovn().V1().IptablesSnatRules()
+	haStores, err := registerNatHAIndexes(iptablesEipInformer.Informer(), iptablesFipInformer.Informer(), iptablesDnatRuleInformer.Informer(), iptablesSnatRuleInformer.Informer())
+	if err != nil {
+		util.LogFatalAndExit(err, "register NAT gateway HA indexes")
+	}
 	vlanInformer := kubeovnInformerFactory.Kubeovn().V1().Vlans()
 	providerNetworkInformer := kubeovnInformerFactory.Kubeovn().V1().ProviderNetworks()
 	sgInformer := kubeovnInformerFactory.Kubeovn().V1().SecurityGroups()
@@ -587,6 +592,7 @@ func Run(ctx context.Context, config *Configuration) {
 		updateVirtualParentsQueue: newTypedRateLimitingQueue[string]("UpdateVirtualParents", nil),
 		delVirtualIPQueue:         newTypedRateLimitingQueue[*kubeovnv1.Vip]("DeleteVirtualIP", nil),
 
+		natHAStores:            haStores,
 		iptablesEipsLister:     iptablesEipInformer.Lister(),
 		iptablesEipSynced:      iptablesEipInformer.Informer().HasSynced,
 		addIptablesEipQueue:    newTypedRateLimitingQueue("AddIptablesEip", custCrdRateLimiter),
