@@ -52,7 +52,9 @@ func (c *Controller) enqueueUpdateVpc(oldObj, newObj any) {
 	newVpc := newObj.(*kubeovnv1.Vpc)
 
 	if oldVpc.Status.BFDPort.Name != newVpc.Status.BFDPort.Name || oldVpc.Status.BFDPort.IP != newVpc.Status.BFDPort.IP {
-		c.addOrUpdateVpcQueue.Add(newVpc.Name)
+		if hasStatelessEIPPolicy(newVpc) {
+			c.addOrUpdateVpcQueue.Add(newVpc.Name)
+		}
 		gws, err := c.vpcNatGatewayLister.List(labels.Everything())
 		if err != nil {
 			klog.Errorf("list NAT gateways for VPC %s BFD port change: %v", newVpc.Name, err)
@@ -139,8 +141,10 @@ func (c *Controller) handleDelVpc(vpc *kubeovnv1.Vpc) error {
 		return err
 	}
 
-	if err := c.pruneNatHABFD(vpc.Name, nil); err != nil {
-		return err
+	if hasVpcBFDPort(vpc) {
+		if err := c.pruneNatHABFD(vpc.Name, nil); err != nil {
+			return err
+		}
 	}
 	// clean up vpc last policies cached
 	c.vpcLastPoliciesMap.Delete(vpc.Name)
@@ -590,7 +594,7 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		}
 	}
 
-	if vpc.Spec.BFDPort.IsEnabled() || vpc.Status.BFDPort.Name != "" || slices.ContainsFunc(policyRouteLogical, func(p *ovnnb.LogicalRouterPolicy) bool { return p.ExternalIDs[natHABFDOwner] == vpc.Name }) {
+	if hasVpcBFDPort(vpc) || slices.ContainsFunc(policyRouteLogical, func(p *ovnnb.LogicalRouterPolicy) bool { return p.ExternalIDs[natHABFDOwner] == vpc.Name }) {
 		if err := c.pruneNatHABFD(vpc.Name, sessions); err != nil {
 			return err
 		}

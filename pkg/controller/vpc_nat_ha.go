@@ -445,33 +445,57 @@ func (c *Controller) statelessReturnHops(v *ovn.Vpc, name string, sessions map[s
 	return hops, nil
 }
 
+func natHAEventRef(obj any) (gateway, eip string) {
+	switch o := obj.(type) {
+	case *core.Pod:
+		return o.Labels[util.VpcNatGatewayNameLabel], ""
+	case *ovn.VpcNatGateway:
+		return o.Name, ""
+	case *ovn.IptablesEIP:
+		return o.Spec.NatGwDp, ""
+	case *ovn.IptablesFIPRule:
+		return "", o.Spec.EIP
+	case *ovn.IptablesDnatRule:
+		return "", o.Spec.EIP
+	case *ovn.IptablesSnatRule:
+		return "", o.Spec.EIP
+	}
+	return "", ""
+}
+
+func (c *Controller) natHAEventGateway(gateway, eip string) string {
+	if eip != "" {
+		if e, err := c.iptablesEipsLister.Get(eip); err == nil {
+			return e.Spec.NatGwDp
+		}
+	}
+	return gateway
+}
+
 func (c *Controller) enqueueNATHA(obj any) {
 	if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 		obj = t.Obj
 	}
-	var name, eip string
-	switch o := obj.(type) {
-	case *core.Pod:
-		name = o.Labels[util.VpcNatGatewayNameLabel]
-	case *ovn.VpcNatGateway:
-		name = o.Name
-		if o.Status.HA != nil || o.Spec.Replicas == 2 {
-			c.addOrUpdateVpcQueue.Add(o.Spec.Vpc)
-		}
-	case *ovn.IptablesEIP:
-		name = o.Spec.NatGwDp
-	case *ovn.IptablesFIPRule:
-		eip = o.Spec.EIP
-	case *ovn.IptablesDnatRule:
-		eip = o.Spec.EIP
-	case *ovn.IptablesSnatRule:
-		eip = o.Spec.EIP
+	if g, ok := obj.(*ovn.VpcNatGateway); ok && (g.Status.HA != nil || g.Spec.Replicas == 2) {
+		// The gateway may already be absent from the lister on deletion.
+		c.addOrUpdateVpcQueue.Add(g.Spec.Vpc)
 	}
-	if eip != "" {
-		if e, err := c.iptablesEipsLister.Get(eip); err == nil {
-			name = e.Spec.NatGwDp
+	c.enqueueUpdateNATHA(nil, obj)
+}
+
+func (c *Controller) enqueueUpdateNATHA(oldObj, newObj any) {
+	oldGateway, oldEIP := natHAEventRef(oldObj)
+	gateway, eip := natHAEventRef(newObj)
+	name := c.natHAEventGateway(gateway, eip)
+	if oldGateway != gateway || oldEIP != eip {
+		if prev := c.natHAEventGateway(oldGateway, oldEIP); prev != name {
+			c.enqueueNATHAGateway(prev)
 		}
 	}
+	c.enqueueNATHAGateway(name)
+}
+
+func (c *Controller) enqueueNATHAGateway(name string) {
 	if name == "" {
 		return
 	}
@@ -479,14 +503,12 @@ func (c *Controller) enqueueNATHA(obj any) {
 	if err != nil {
 		return
 	}
-	// A statelessEIP policy can remain after a completed scale-down. Keep its
-	// single primary next hop in sync with EIP, Pod and mapping changes too.
-	if v, err := c.vpcsLister.Get(g.Spec.Vpc); err == nil && slices.ContainsFunc(v.Spec.PolicyRoutes, func(r *ovn.PolicyRoute) bool { return r.StatelessEIP != "" }) {
-		c.addOrUpdateVpcQueue.Add(v.Name)
-	}
 	if g.Spec.Replicas == 2 || g.Status.HA != nil {
 		c.enqueueAddOrUpdateVpcNatGwByName(name, "HA member change")
 		c.addOrUpdateVpcQueue.Add(g.Spec.Vpc)
+	} else if v, err := c.vpcsLister.Get(g.Spec.Vpc); err == nil && hasStatelessEIPPolicy(v) {
+		// After scale-down, a statelessEIP policy can still track the primary.
+		c.addOrUpdateVpcQueue.Add(v.Name)
 	}
 }
 

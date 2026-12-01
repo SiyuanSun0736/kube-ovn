@@ -14,6 +14,14 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+func hasVpcBFDPort(vpc *ovnv1.Vpc) bool {
+	return vpc.Spec.BFDPort.IsEnabled() || vpc.Status.BFDPort.Name != ""
+}
+
+func hasStatelessEIPPolicy(vpc *ovnv1.Vpc) bool {
+	return slices.ContainsFunc(vpc.Spec.PolicyRoutes, func(r *ovnv1.PolicyRoute) bool { return r.StatelessEIP != "" })
+}
+
 func natGatewayBFDPeer(vpc *ovnv1.Vpc) string {
 	if !vpc.Spec.BFDPort.IsEnabled() || vpc.Status.BFDPort.Name == "" || vpc.Status.BFDPort.IP != vpc.Spec.BFDPort.IP {
 		return ""

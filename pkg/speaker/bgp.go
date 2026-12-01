@@ -255,8 +255,7 @@ func (c *Controller) isRouteAnnounced(route string) bool {
 func (c *Controller) routeAnnounced(route string) (bool, error) {
 	prefix, err := parsePrefix(route)
 	if err != nil {
-		klog.Errorf("failed to parse route %s: %v", route, err)
-		return false, err
+		return false, fmt.Errorf("parse route %s: %w", route, err)
 	}
 
 	afi := prefixToAFI(prefix)
@@ -281,8 +280,7 @@ func (c *Controller) routeAnnounced(route string) (bool, error) {
 	}
 
 	if err := c.config.BgpServer.ListPath(listPathRequest, fn); err != nil {
-		klog.Errorf("failed to list paths for route %s: %v", route, err)
-		return false, err
+		return false, fmt.Errorf("list paths for route %s: %w", route, err)
 	}
 
 	return found, nil

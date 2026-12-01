@@ -64,32 +64,24 @@ func (c *Controller) initNodeRouteEIPMode() {
 		)
 	}
 
-	wake := func(obj any) {
-		if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-			obj = t.Obj
-		}
-		var name string
-		switch o := obj.(type) {
-		case *corev1.Pod:
-			name = o.Labels[util.VpcNatGatewayNameLabel]
-		case *kubeovnv1.VpcNatGateway:
-			name = o.Name
-		}
-		if name == "" {
+	wake := func(oldObj, newObj any) {
+		oldName, name := gatewayNameForEIPEvent(oldObj), gatewayNameForEIPEvent(newObj)
+		if oldName == "" && name == "" {
 			return
 		}
 		list, err := c.eipLister.List(labels.Everything())
 		if err != nil {
-			klog.Errorf("list EIPs for gateway %s: %v", name, err)
+			klog.Errorf("list EIPs for gateway update from %q to %q: %v", oldName, name, err)
 			return
 		}
 		for _, e := range list {
-			if e.Spec.NatGwDp == name {
+			if g := e.Spec.NatGwDp; g != "" && (g == oldName || g == name) {
 				c.eipQueue.Add(e.Name)
 			}
 		}
 	}
-	handlers := cache.ResourceEventHandlerFuncs{AddFunc: wake, DeleteFunc: wake, UpdateFunc: func(oldObj, newObj any) { wake(oldObj); wake(newObj) }}
+	wakeForObject := func(obj any) { wake(nil, obj) }
+	handlers := cache.ResourceEventHandlerFuncs{AddFunc: wakeForObject, DeleteFunc: wakeForObject, UpdateFunc: wake}
 	_, _ = c.kubeovnInformerFactory.Kubeovn().V1().VpcNatGateways().Informer().AddEventHandler(handlers)
 	if c.gwPodsInformerFactory != nil {
 		_, _ = c.gwPodsInformerFactory.Core().V1().Pods().Informer().AddEventHandler(handlers)
@@ -101,6 +93,19 @@ func (c *Controller) initNodeRouteEIPMode() {
 		UpdateFunc: c.enqueueUpdateNodeRouteEIP,
 		DeleteFunc: c.enqueueDeleteNodeRouteEIP,
 	})
+}
+
+func gatewayNameForEIPEvent(obj any) string {
+	if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = t.Obj
+	}
+	switch o := obj.(type) {
+	case *corev1.Pod:
+		return o.Labels[util.VpcNatGatewayNameLabel]
+	case *kubeovnv1.VpcNatGateway:
+		return o.Name
+	}
+	return ""
 }
 
 // enqueueAddNodeRouteEIP handles add events for IptablesEIP in node route mode.
@@ -243,7 +248,8 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 	}
 
 	if g := c.haGateway(eip); g != nil {
-		return c.reconcileLocalHAEIP(g, eip)
+		_, err := c.reconcileLocalHAEIP(g, eip, false)
+		return err
 	}
 	// Skip non-ready EIPs - they will be processed when they become ready
 	// Periodic reconcile (syncNodeRouteEIPs) will clean up any stale routes
@@ -402,8 +408,6 @@ func (c *Controller) resolveEipRedirectTarget(eip *kubeovnv1.IptablesEIP) (*TCRe
 func (c *Controller) syncNodeRouteEIPs() error {
 	c.eipRoutingMu.Lock()
 	defer c.eipRoutingMu.Unlock()
-	haCandidates := make(map[string]*corev1.Pod)
-	var haSyncOK bool
 	expectedPrefixes := make(prefixMap)
 	expectedEipTargets := make(map[string]TCRedirectTarget)
 	var retainedEIPs []string
@@ -427,15 +431,13 @@ func (c *Controller) syncNodeRouteEIPs() error {
 	for _, eip := range eips {
 		if g := c.haGateway(eip); g != nil {
 			c.prepareHAGuards(g, eip)
-			p := c.localHAMember(g, eip)
-			if p != nil {
-				haCandidates[eip.Name] = p
-				target, err := c.haServingTarget(g, p, eip)
-				if err != nil {
-					klog.Errorf("resolve HA EIP %s gateway %s pod %s: %v", eip.Name, g.Name, p.Name, err)
-				} else if validTCRedirectTarget(target) {
-					expectedEipTargets[eip.Spec.V4ip] = target
-				}
+			keep, err := c.reconcileLocalHAEIP(g, eip, true)
+			if err != nil {
+				klog.Errorf("reconcile HA gateway %s EIP %s on node %s: %v", g.Name, eip.Name, c.config.NodeName, err)
+			}
+			if keep {
+				addExpectedPrefix(eip.Spec.V4ip, expectedPrefixes)
+				retainedEIPs = append(retainedEIPs, eip.Spec.V4ip)
 			}
 			continue
 		}
@@ -484,16 +486,8 @@ func (c *Controller) syncNodeRouteEIPs() error {
 			err = c.tcManager.SyncEIPs(expectedEipTargets, retainedEIPs...)
 		}
 		if err != nil {
-			// Ordinary EIPs can use the kernel fallback. HA EIPs require TC.
-			klog.Errorf("failed to sync EIP redirection targets: %v", err)
+			klog.Errorf("failed to sync EIP redirection targets on node %s: %v", c.config.NodeName, err)
 			redirectErrors = append(redirectErrors, err)
-		} else {
-			haSyncOK = true
-			for _, e := range eips {
-				if haCandidates[e.Name] != nil && validTCRedirectTarget(expectedEipTargets[e.Spec.V4ip]) {
-					addExpectedPrefix(e.Spec.V4ip, expectedPrefixes)
-				}
-			}
 		}
 	}
 
@@ -519,28 +513,6 @@ func (c *Controller) syncNodeRouteEIPs() error {
 	if err := c.reconcileRoutes(expectedPrefixes); err != nil {
 		klog.Errorf("failed to reconcile routes: %v", err)
 		redirectErrors = append(redirectErrors, err)
-	}
-
-	for _, e := range eips {
-		p := haCandidates[e.Name]
-		if p == nil {
-			continue
-		}
-		var ack string
-		if haSyncOK && validTCRedirectTarget(expectedEipTargets[e.Spec.V4ip]) {
-			g := c.haGateway(e)
-			if g != nil && g.Status.HA != nil {
-				announced, err := c.routeAnnounced(e.Spec.V4ip)
-				if err != nil {
-					klog.Errorf("HA gateway %s EIP %s check BGP path: %v", g.Name, e.Name, err)
-				} else if announced {
-					ack = util.NatGatewayServingToken(g, p, g.Status.HA)
-				}
-			}
-		}
-		if err := c.patchHAPodAck(p, util.NatGatewayServingAck, ack); err != nil {
-			klog.Errorf("HA EIP %s Pod %s/%s update serving status: %v", e.Name, p.Namespace, p.Name, err)
-		}
 	}
 
 	return errors.Join(redirectErrors...)

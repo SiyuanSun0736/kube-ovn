@@ -866,7 +866,9 @@ func Run(ctx context.Context, config *Configuration) {
 		klog.Infof("BGP LB VIP mode active: Service/VIP informer caches are synced and service handlers will start")
 	}
 
-	haEvents := cache.ResourceEventHandlerFuncs{AddFunc: controller.enqueueNATHA, DeleteFunc: controller.enqueueNATHA, UpdateFunc: func(oldObj, newObj any) { controller.enqueueNATHA(oldObj); controller.enqueueNATHA(newObj) }}
+	haEvents := cache.ResourceEventHandlerFuncs{
+		AddFunc: controller.enqueueNATHA, DeleteFunc: controller.enqueueNATHA, UpdateFunc: controller.enqueueUpdateNATHA,
+	}
 	for _, inf := range []cache.SharedIndexInformer{podInformer.Informer(), vpcNatGatewayInformer.Informer(), iptablesEipInformer.Informer(), iptablesFipInformer.Informer(), iptablesDnatRuleInformer.Informer(), iptablesSnatRuleInformer.Informer()} {
 		if _, err = inf.AddEventHandler(haEvents); err != nil {
 			util.LogFatalAndExit(err, "register NAT gateway HA informer")

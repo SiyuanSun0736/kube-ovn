@@ -144,52 +144,76 @@ func (c *Controller) clearPrimaryHAGuards() {
 	}
 }
 
-func (c *Controller) reconcileLocalHAEIP(g *ovn.VpcNatGateway, e *ovn.IptablesEIP) error {
+// reconcileLocalHAEIP returns whether the full sync should retain the route and
+// TC entry. A working TC entry is retained while BGP or the status write retries.
+func (c *Controller) reconcileLocalHAEIP(g *ovn.VpcNatGateway, e *ovn.IptablesEIP, fullSync bool) (bool, error) {
 	ip := e.Spec.V4ip
 	if ip == "" {
-		return nil
+		return false, nil
 	}
 	p := c.localHAMember(g, e)
+	draining := c.localHADrainingPod(g, e)
+	if fullSync && p == nil && draining == nil {
+		// The full sync already removes stale routes and TC entries for remote members.
+		return false, nil
+	}
 	if p != nil {
 		target, err := c.haServingTarget(g, p, e)
-		if err == nil && validTCRedirectTarget(target) {
-			if err = c.tcManager.Attach(c.config.TcBpfInterface); err == nil {
+		if err == nil {
+			if validTCRedirectTarget(target) {
 				err = c.tcManager.AddEIP(net.ParseIP(ip), target)
-			}
-			if err == nil {
-				announced, err := c.routeAnnounced(ip)
-				if err != nil {
-					return err
-				}
-				if !announced {
-					if err := c.addRoute(ip); err != nil {
-						return err
-					}
-				}
-				return c.patchHAPodAck(p, util.NatGatewayServingAck, util.NatGatewayServingToken(g, p, g.Status.HA))
+			} else {
+				err = fmt.Errorf("invalid TC redirect target %+v", target)
 			}
 		}
-		klog.Errorf("HA gateway %s EIP %s pod %s/%s: no usable TC target (%v), withdrawing", g.Name, e.Name, p.Namespace, p.Name, err)
+		if err == nil {
+			announced, err := c.routeAnnounced(ip)
+			if err != nil {
+				return true, err
+			}
+			if !announced {
+				if err := c.addRoute(ip); err != nil {
+					return true, err
+				}
+				// With no eligible peers, addRoute can succeed without installing a path.
+				announced, err = c.routeAnnounced(ip)
+				if err != nil {
+					return true, err
+				}
+				if !announced {
+					return true, c.patchHAPodAck(p, util.NatGatewayServingAck, "")
+				}
+			}
+			return true, c.patchHAPodAck(p, util.NatGatewayServingAck, util.NatGatewayServingToken(g, p, g.Status.HA))
+		}
+		klog.Errorf("HA gateway %s EIP %s pod %s/%s has no usable TC target: %v", g.Name, e.Name, p.Namespace, p.Name, err)
 	}
 	announced, err := c.routeAnnounced(ip)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if announced {
-		if err = c.delRoute(ip); err != nil {
-			return err
+		if err := c.delRoute(ip); err != nil {
+			return false, err
 		}
 	}
 	if c.config.EnableTcBpfRedirect {
-		if err = c.tcManager.DeleteEIP(net.ParseIP(ip)); err != nil {
-			return err
+		if err := c.tcManager.DeleteEIP(net.ParseIP(ip)); err != nil {
+			return false, err
 		}
 	}
 	if p != nil {
 		if err := c.patchHAPodAck(p, util.NatGatewayServingAck, ""); err != nil {
-			return err
+			return false, err
 		}
 	}
+	if draining != nil {
+		return false, c.patchHAPodAck(draining, util.NatGatewayDrainAck, util.NatGatewayDrainToken(g, draining))
+	}
+	return false, nil
+}
+
+func (c *Controller) localHADrainingPod(g *ovn.VpcNatGateway, e *ovn.IptablesEIP) *core.Pod {
 	h := g.Status.HA
 	if h == nil || !h.Draining || h.EIP != e.Name {
 		return nil
@@ -198,13 +222,9 @@ func (c *Controller) reconcileLocalHAEIP(g *ovn.VpcNatGateway, e *ovn.IptablesEI
 	if ns == "" {
 		ns = c.config.VpcNatGwNamespace
 	}
-	q, err := c.gwPodsLister.Pods(ns).Get(util.GenNatGwName(g.Name) + "-1")
-	if err != nil || q.Spec.NodeName != c.config.NodeName {
+	p, err := c.gwPodsLister.Pods(ns).Get(util.GenNatGwName(g.Name) + "-1")
+	if err != nil || p.Spec.NodeName != c.config.NodeName {
 		return nil
 	}
-	token := util.NatGatewayDrainToken(g, q)
-	if q.Annotations[util.NatGatewayDrainAck] == token {
-		return nil
-	}
-	return util.PatchAnnotations(c.config.KubeClient.CoreV1().Pods(ns), q.Name, util.KVPatch{util.NatGatewayDrainAck: token})
+	return p
 }
