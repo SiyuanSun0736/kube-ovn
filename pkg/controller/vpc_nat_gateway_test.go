@@ -1173,3 +1173,46 @@ func TestCleanRateAndBurstLimit(t *testing.T) {
 	require.Equal(t, "fallback", cleanBurstLimit("abc", "fallback"))
 	require.Equal(t, "fallback", cleanBurstLimit("", "fallback"))
 }
+
+func TestRoutedGatewayRulesReachRunningReplicas(t *testing.T) {
+	gw := fakeGw("routed")
+	gw.Spec.Replicas = 2
+	gw.Spec.DataplaneMode = util.NatDataplaneModeStatelessNft
+	gw.Annotations = map[string]string{util.NatGwRoutedNADAnnotation: "transit"}
+	first := fakeNatGwPod(gw.Name, true)
+	second := first.DeepCopy()
+	second.Name = util.GenNatGwName(gw.Name) + "-1"
+	other := fakeNatGwPod("unrelated", true)
+	pending := first.DeepCopy()
+	pending.Name = util.GenNatGwName(gw.Name) + "-2"
+	pending.Status.Phase = corev1.PodPending
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}, Pods: []*corev1.Pod{first, second, pending, other}})
+	require.NoError(t, err)
+	c := fc.fakeController
+	calls := map[string][]string{}
+	c.execRulesInPod = func(pod *corev1.Pod, op string, _ []string) error {
+		calls[op] = append(calls[op], pod.Name)
+		return nil
+	}
+	require.NoError(t, c.createEipInPod(gw.Name, "192.0.2.1/32", first.Namespace))
+	require.NoError(t, c.createFipInPod(gw.Name, "192.0.2.1", "172.16.1.2"))
+	require.NoError(t, c.createDnatInPod(gw.Name, "tcp", "192.0.2.2", "172.16.1.3", "80", "8080"))
+	for _, op := range []string{natGwEipAdd, natGwStatelessFipAdd, natGwStatelessDnatAdd} {
+		require.ElementsMatch(t, []string{first.Name, second.Name}, calls[op], op)
+	}
+}
+
+func TestReplayWhenOlderReplicaFinishesInit(t *testing.T) {
+	older, newer := fakeNatGwPod("gw", false), fakeNatGwPod("gw", true)
+	older.UID = "first"
+	newer.UID = "second"
+	before, err := natGwMemberReplayToken([]*corev1.Pod{newer, older})
+	require.NoError(t, err)
+	older.Annotations[util.VpcNatGatewayInitAnnotation] = "true"
+	after, err := natGwMemberReplayToken([]*corev1.Pod{newer, older})
+	require.NoError(t, err)
+	require.NotEqual(t, before, after)
+	shuffled, err := natGwMemberReplayToken([]*corev1.Pod{older, newer})
+	require.NoError(t, err)
+	require.Equal(t, after, shuffled)
+}

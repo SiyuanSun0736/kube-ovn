@@ -1031,7 +1031,7 @@ func diffPolicyRouteWithLogical(exists []*ovnnb.LogicalRouterPolicy, target []*k
 
 	for _, item := range exists {
 		klog.Infof("diffPolicyRouteWithLogical item: %+v", item)
-		if item.ExternalIDs["vpc-egress-gateway"] != "" || item.ExternalIDs["subnet"] != "" ||
+		if item.ExternalIDs[routedReturnOwner] == "true" || item.ExternalIDs["vpc-egress-gateway"] != "" || item.ExternalIDs["subnet"] != "" ||
 			item.ExternalIDs["isU2ORoutePolicy"] == "true" {
 			continue
 		}

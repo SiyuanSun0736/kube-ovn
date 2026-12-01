@@ -1410,6 +1410,7 @@ func (c *Controller) shutdown() {
 
 func (c *Controller) startWorkers(ctx context.Context) {
 	klog.Info("Starting workers")
+	go wait.Until(c.reconcileRoutedReturnPaths, 5*time.Second, ctx.Done())
 
 	go wait.Until(runWorker("add/update vpc", c.addOrUpdateVpcQueue, c.handleAddOrUpdateVpc), time.Second, ctx.Done())
 	go wait.Until(runWorker("delete vpc", c.delVpcQueue, c.handleDelVpc), time.Second, ctx.Done())

@@ -38,6 +38,14 @@ func TestNatGatewayOperation(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
+	gw = gw.DeepCopy()
+	gw.Annotations = map[string]string{util.NatGwRoutedNADAnnotation: "transport"}
+	require.NoError(t, indexer.Update(gw))
+	for op, want := range map[string]string{natGwDnatAdd: natGwStatelessDnatAdd, natGwDnatDel: natGwStatelessDnatDel} {
+		got, err := c.natGatewayOperation("gw", op)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
 	require.Equal(t, util.NatDataplaneModeStatelessNft, c.getNatGwDataplaneMode(gw))
 	_, err := c.natGatewayOperation("missing", natGwDnatAdd)
 	require.Error(t, err)
@@ -370,4 +378,38 @@ func TestStatelessRetryPreservesMode(t *testing.T) {
 	patched, err := fc.fakeController.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Get(t.Context(), "gw", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, util.NatDataplaneModeStatelessNft, patched.Status.DataplaneMode)
+}
+
+func TestRoutedGatewayRejectsCrossKindMappings(t *testing.T) {
+	gw := fakeGw("gw")
+	gw.Spec.DataplaneMode = util.NatDataplaneModeStatelessNft
+	gw.Annotations = map[string]string{util.NatGwRoutedNADAnnotation: "rv"}
+	gwIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	eips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	fips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	dnats := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	c := &Controller{vpcNatGatewayLister: listers.NewVpcNatGatewayLister(gwIndex), iptablesEipsLister: listers.NewIptablesEIPLister(eips), iptablesFipsLister: listers.NewIptablesFIPRuleLister(fips), iptablesDnatRulesLister: listers.NewIptablesDnatRuleLister(dnats)}
+	require.NoError(t, gwIndex.Add(gw))
+	for _, name := range []string{"public-a", "public-b"} {
+		require.NoError(t, eips.Add(&kubeovnv1.IptablesEIP{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: kubeovnv1.IptablesEIPSpec{NatGwDp: "gw"}}))
+	}
+	fip := &kubeovnv1.IptablesFIPRule{ObjectMeta: metav1.ObjectMeta{Name: "same-name"}, Spec: kubeovnv1.IptablesFIPRuleSpec{EIP: "public-a", InternalIP: "10.0.0.2"}}
+	dnat := &kubeovnv1.IptablesDnatRule{ObjectMeta: metav1.ObjectMeta{Name: "same-name"}, Spec: kubeovnv1.IptablesDnatRuleSpec{EIP: "public-b", InternalIP: "10.0.0.2", Protocol: "tcp", InternalPort: "8080", ExternalPort: "80"}}
+	require.NoError(t, fips.Add(fip))
+	require.ErrorContains(t, c.validateDnatRule(dnat), "conflicts with FIP")
+	dnat.Spec.InternalIP = "10.0.0.3"
+	require.NoError(t, c.validateDnatRule(dnat))
+	dnat.Spec.EIP = "public-a"
+	require.ErrorContains(t, c.validateDnatRule(dnat), "conflicts with FIP")
+	require.NoError(t, fips.Delete(fip))
+	require.NoError(t, dnats.Add(dnat))
+	require.ErrorContains(t, c.validateFipRule(fip), "conflicts with DNAT")
+}
+
+func TestClusterIPOnlyDnatDoesNotReservePublicReversePath(t *testing.T) {
+	fip := statelessMapping{kind: "FIP", name: "public", eip: "eip", host: "10.0.0.2"}
+	internal := statelessMapping{kind: "DNAT", name: "clusterip", host: "10.0.0.2", protocol: "tcp", port: "8080"}
+	eips := map[string]bool{"eip": true}
+	require.NoError(t, checkStatelessMappingConflict("gw", fip, internal, eips))
+	require.NoError(t, checkStatelessMappingConflict("gw", internal, fip, eips))
 }

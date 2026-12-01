@@ -1,0 +1,120 @@
+package daemon
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/klog/v2"
+
+	"github.com/kubeovn/kube-ovn/pkg/util"
+)
+
+// Only reconcile IPv4 main-table host routes on links owned by the routed CNI.
+const routedEIPProtocol = util.RoutedEIPProtocol
+
+func ownedRoutedLink(link netlink.Link) bool {
+	return link.Type() == "veth" && link.Attrs().MasterIndex == 0 && strings.HasPrefix(link.Attrs().Alias, "kube-ovn:routed:")
+}
+
+func (c *Controller) reconcileRoutedEIPs() {
+	pods, err := c.podsLister.List(labels.SelectorFromSet(labels.Set{util.VpcNatGatewayLabel: "true"}))
+	if err != nil {
+		klog.Errorf("list local gateways for routed EIPs: %v", err)
+		return
+	}
+	local := make(map[string]*corev1.Pod)
+	for _, p := range pods {
+		if util.IsRoutedGatewayMember(p) && p.Spec.NodeName == c.config.NodeName && p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && p.Annotations[util.VpcNatGatewayInitAnnotation] == "true" {
+			local[p.Namespace+"/"+getNatGwNameFromPod(p)] = p
+		}
+	}
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Protocol: routedEIPProtocol, Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_PROTOCOL|netlink.RT_FILTER_TABLE)
+	if err != nil {
+		klog.Errorf("list routed EIP routes on %s: %v", c.config.NodeName, err)
+		return
+	}
+	node, err := c.nodesLister.Get(c.config.NodeName)
+	if err != nil {
+		klog.Errorf("read routed WAN configuration for node %s: %v", c.config.NodeName, err)
+		return
+	}
+	wans, err := parseRoutedWAN(node.Annotations[routedWANAnnotation])
+	if err != nil {
+		klog.Errorf("invalid routed WAN configuration for node %s: %v", node.Name, err)
+		return
+	}
+	wanRules := make(map[vipWANRule]bool)
+	if len(local) == 0 && len(routes) == 0 {
+		syncWANRules(node.Name, wanRules)
+		return
+	}
+	eips, err := c.iptablesEipsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("list EIPs on %s: %v", c.config.NodeName, err)
+		return
+	}
+	keep := make(map[string]bool)
+	for _, e := range eips {
+		ns := e.Spec.Namespace
+		if ns == "" {
+			ns = c.config.PodNamespace
+		}
+		p := local[ns+"/"+e.Spec.NatGwDp]
+		if p == nil || !e.Status.Ready || e.DeletionTimestamp != nil {
+			continue
+		}
+		vip, err := netip.ParseAddr(e.Status.IP)
+		if err != nil || !vip.Is4() || e.Spec.V4ip != vip.String() {
+			continue
+		}
+		keep[vip.String()] = true
+		dev, err := ensureRoutedEIP(p, vip)
+		if err != nil {
+			klog.Errorf("sync routed EIP %s (%s) for gateway %s/%s: %v", e.Name, vip, ns, p.Name, err)
+			continue
+		}
+		for _, rule := range wantedWANRules(wans, vip, dev) {
+			wanRules[rule] = true
+		}
+	}
+	syncWANRules(node.Name, wanRules)
+	for _, r := range routes {
+		if r.Dst == nil || keep[r.Dst.IP.String()] {
+			continue
+		}
+		ones, bits := r.Dst.Mask.Size()
+		if ones != 32 || bits != 32 {
+			continue
+		}
+		link, err := netlink.LinkByIndex(r.LinkIndex)
+		if err != nil || !ownedRoutedLink(link) {
+			continue
+		}
+		if err := netlink.RouteDel(&r); err != nil {
+			klog.Errorf("delete stale routed EIP %s dev %s: %v", r.Dst, link.Attrs().Name, err)
+		}
+	}
+}
+
+func ensureRoutedEIP(p *corev1.Pod, vip netip.Addr) (string, error) {
+	peer, err := util.RoutedGatewayPeer(p)
+	if err != nil {
+		return "", err
+	}
+	prefix := netip.PrefixFrom(peer, 30).Masked()
+	dev := fmt.Sprintf("korv%x", prefix.Addr().As4())
+	link, err := netlink.LinkByName(dev)
+	if err != nil {
+		return "", err
+	}
+	if !ownedRoutedLink(link) {
+		return "", fmt.Errorf("%s is not a routed CNI link", dev)
+	}
+	return dev, netlink.RouteReplace(&netlink.Route{Dst: &net.IPNet{IP: vip.AsSlice(), Mask: net.CIDRMask(32, 32)}, Gw: peer.AsSlice(), LinkIndex: link.Attrs().Index, Protocol: routedEIPProtocol, Table: unix.RT_TABLE_MAIN})
+}

@@ -223,7 +223,8 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 	}
 
 	// Check if the NAT gateway pod is running on the local node
-	if !c.hasNatGwPodOnLocalNode(eip) {
+	routed, ready := c.localGatewayPath(eip)
+	if !ready {
 		klog.V(3).Infof("NAT GW pod for iptables-eip %s not on local node %s, withdrawing routes",
 			eipName, c.config.NodeName)
 		// Withdraw any existing routes for this EIP (in case pod moved to another node)
@@ -234,7 +235,7 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 	// Announce routes only if not already announced (idempotent)
 	var errs []error
 	var eipRedirectTarget *TCRedirectTarget
-	if c.config.EnableTcBpfRedirect {
+	if c.config.EnableTcBpfRedirect && !routed {
 		var err error
 		eipRedirectTarget, _, err = c.resolveEipRedirectTarget(eip)
 		if err != nil {
@@ -247,7 +248,7 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 		if ip == "" {
 			continue
 		}
-		if c.config.EnableTcBpfRedirect {
+		if c.config.EnableTcBpfRedirect && !routed {
 			if eipRedirectTarget == nil || !validTCRedirectTarget(*eipRedirectTarget) {
 				klog.V(3).Infof("deferring BGP route announcement for EIP %s until TC redirect target is ready", ip)
 				continue
@@ -256,6 +257,11 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 				klog.Errorf("failed to add EIP %s to TC BPF map: %v", ip, err)
 				errs = append(errs, err)
 				continue
+			}
+		}
+		if routed && c.config.EnableTcBpfRedirect {
+			if err := c.tcManager.DeleteEIP(net.ParseIP(ip)); err != nil {
+				return fmt.Errorf("remove stale TC target for routed EIP %s (%s): %w", eip.Name, ip, err)
 			}
 		}
 		if c.isRouteAnnounced(ip) {
@@ -275,6 +281,37 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// localGatewayPath uses the same readiness decision for queued events and periodic reconciliation.
+func (c *Controller) localGatewayPath(eip *kubeovnv1.IptablesEIP) (routed, ready bool) {
+	if c.natgatewayLister != nil && eip.Spec.NatGwDp != "" {
+		gw, err := c.natgatewayLister.Get(eip.Spec.NatGwDp)
+		if err != nil {
+			return false, false
+		}
+		if gw.Annotations[util.NatGwRoutedNADAnnotation] != "" {
+			if gw.DeletionTimestamp != nil || eip.Spec.V4ip == "" || eip.Status.IP != eip.Spec.V4ip || eip.Spec.V6ip != "" {
+				return true, false
+			}
+			ns := gw.Spec.Namespace
+			if ns == "" {
+				ns = c.config.VpcNatGwNamespace
+			}
+			pods, err := c.gwPodsLister.Pods(ns).List(labels.SelectorFromSet(labels.Set{util.VpcNatGatewayNameLabel: gw.Name}))
+			if err != nil {
+				klog.Errorf("list local routed gateway %s/%s for EIP %s: %v", ns, gw.Name, eip.Name, err)
+				return true, false
+			}
+			for _, p := range pods {
+				if p.Spec.NodeName == c.config.NodeName && isPodRunning(p) && util.IsRoutedGatewayMember(p) && p.Annotations[util.VpcNatGatewayInitAnnotation] == "true" && routedEIPReachable(p, eip.Spec.V4ip) {
+					return true, true
+				}
+			}
+			return true, false
+		}
+	}
+	return false, c.hasNatGwPodOnLocalNode(eip)
 }
 
 // hasNatGwPodOnLocalNode checks if the NAT gateway pod for this EIP is running on the local node.
@@ -387,13 +424,14 @@ func (c *Controller) syncNodeRouteEIPs() error {
 		}
 
 		// Only announce EIPs for local NAT gateway pods
-		if !c.hasNatGwPodOnLocalNode(eip) {
+		routed, ready := c.localGatewayPath(eip)
+		if !ready {
 			continue
 		}
 
 		var eipRedirectTarget *TCRedirectTarget
 		var retainStale bool
-		if c.config.EnableTcBpfRedirect {
+		if c.config.EnableTcBpfRedirect && !routed {
 			cacheKey := eip.Spec.NatGwDp
 			if cached, ok := eipResolutionCache[cacheKey]; ok {
 				eipRedirectTarget, retainStale = cached.eipRedirectTarget, cached.retainStale

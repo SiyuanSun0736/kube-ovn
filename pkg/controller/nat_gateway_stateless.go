@@ -41,6 +41,14 @@ func (c *Controller) natGatewayOperation(dp, operation string) (string, error) {
 		return operation, nil
 	}
 	switch operation {
+	case natGwDnatAdd, natGwDnatDel:
+		if gw.Annotations[util.NatGwRoutedNADAnnotation] != "" {
+			if operation == natGwDnatAdd {
+				return natGwStatelessDnatAdd, nil
+			}
+			return natGwStatelessDnatDel, nil
+		}
+		return operation, nil
 	case natGwFipAdd:
 		return natGwStatelessFipAdd, nil
 	case natGwFipDel:
@@ -153,8 +161,26 @@ func (c *Controller) validateStatelessMapping(gwName string, candidate stateless
 		return err
 	}
 
+	// Routed gateways install FIP and port DNAT in the same stateless return path.
+	gw, err := c.vpcNatGatewayLister.Get(gwName)
+	if err != nil {
+		return err
+	}
+	if gw.Annotations[util.NatGwRoutedNADAnnotation] != "" {
+		var other []statelessMapping
+		if candidate.kind == "FIP" {
+			other, err = c.getGatewayDnatRules(gwName, gatewayEips)
+		} else {
+			other, err = c.getGatewayFipRules(gwName, gatewayEips)
+		}
+		if err != nil {
+			return err
+		}
+		mappings = append(mappings, other...)
+	}
+
 	for _, existing := range mappings {
-		if candidate.retiringNames[existing.name] {
+		if candidate.kind == existing.kind && candidate.retiringNames[existing.name] {
 			continue
 		}
 		if err := checkStatelessMappingConflict(gwName, candidate, existing, gatewayEips); err != nil {
@@ -236,11 +262,22 @@ func (c *Controller) getGatewayDnatRules(gwName string, gatewayEips map[string]b
 }
 
 func checkStatelessMappingConflict(gwName string, candidate, existing statelessMapping, gatewayEips map[string]bool) error {
-	if (existing.eip != "" && !gatewayEips[existing.eip] && existing.eip != candidate.eip) || existing.name == candidate.name {
+	if (existing.eip != "" && !gatewayEips[existing.eip] && existing.eip != candidate.eip) || (existing.kind == candidate.kind && existing.name == candidate.name) {
 		return nil
 	}
 	// 已建立生效的映射在重放恢复时，不受未生效的新建冲突请求阻断
 	if candidate.isEstablished && !existing.isEstablished {
+		return nil
+	}
+
+	if existing.kind != candidate.kind {
+		if existing.eip == "" || candidate.eip == "" {
+			return nil
+		} // ClusterIP-only DNAT has no public reverse mapping.
+		host, err := util.StatelessNATIPv4Host(existing.host)
+		if existing.eip != "" && existing.eip == candidate.eip || err == nil && host == candidate.host {
+			return fmt.Errorf("stateless gateway %s: %s %s conflicts with %s %s (EIP %s, backend %s)", gwName, candidate.kind, candidate.name, existing.kind, existing.name, existing.eip, existing.host)
+		}
 		return nil
 	}
 

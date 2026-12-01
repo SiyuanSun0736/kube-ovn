@@ -502,12 +502,15 @@ func (v *ValidatingHook) ValidateVpcNatGW(ctx context.Context, gw *ovnv1.VpcNatG
 		return err
 	}
 
-	if net.ParseIP(gw.Spec.LanIP) == nil {
+	if err := util.ValidateNatGwReplicas(gw); err != nil {
+		return err
+	}
+	if gw.Spec.Replicas <= 1 && net.ParseIP(gw.Spec.LanIP) == nil {
 		err := fmt.Errorf("lanIP %s is not a valid", gw.Spec.LanIP)
 		return err
 	}
 
-	if !util.CIDRContainIP(subnet.Spec.CIDRBlock, gw.Spec.LanIP) {
+	if gw.Spec.LanIP != "" && !util.CIDRContainIP(subnet.Spec.CIDRBlock, gw.Spec.LanIP) {
 		err := fmt.Errorf("lanIP %s is not in the range of subnet %s, cidr %v",
 			gw.Spec.LanIP, subnet.Name, subnet.Spec.CIDRBlock)
 		return err

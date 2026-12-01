@@ -577,11 +577,11 @@ func (c *Controller) handleUpdateIptablesFip(key string) error {
 		}
 		// If Pod started before the redo timestamp, it has not restarted since
 		// the redo was marked — iptables rules are still intact, skip re-creation.
-		fipRedo, _ := time.ParseInLocation("2006-01-02T15:04:05", cachedFip.Status.Redo, time.Local)
+		fipRedo, parseErr := time.ParseInLocation("2006-01-02T15:04:05", cachedFip.Status.Redo, time.Local)
 		if len(gwPod.Status.ContainerStatuses) == 0 || gwPod.Status.ContainerStatuses[0].State.Running == nil {
 			return fmt.Errorf("fip %s: gateway pod container not running, will retry redo", key)
 		}
-		if gwPod.Status.ContainerStatuses[0].State.Running.StartedAt.Before(&metav1.Time{Time: fipRedo}) {
+		if parseErr == nil && gwPod.Status.ContainerStatuses[0].State.Running.StartedAt.Before(&metav1.Time{Time: fipRedo}) {
 			klog.V(3).Infof("fip %s: pod started before redo mark, rules intact, skip", key)
 			return nil
 		}
@@ -979,11 +979,11 @@ func (c *Controller) handleUpdateIptablesDnatRule(key string) error {
 		}
 		// If Pod started before the redo timestamp, it has not restarted since
 		// the redo was marked — iptables rules are still intact, skip re-creation.
-		dnatRedo, _ := time.ParseInLocation("2006-01-02T15:04:05", cachedDnat.Status.Redo, time.Local)
+		dnatRedo, parseErr := time.ParseInLocation("2006-01-02T15:04:05", cachedDnat.Status.Redo, time.Local)
 		if len(gwPod.Status.ContainerStatuses) == 0 || gwPod.Status.ContainerStatuses[0].State.Running == nil {
 			return fmt.Errorf("dnat %s: gateway pod container not running, will retry redo", key)
 		}
-		if gwPod.Status.ContainerStatuses[0].State.Running.StartedAt.Before(&metav1.Time{Time: dnatRedo}) {
+		if parseErr == nil && gwPod.Status.ContainerStatuses[0].State.Running.StartedAt.Before(&metav1.Time{Time: dnatRedo}) {
 			klog.V(3).Infof("dnat %s: pod started before redo mark, rules intact, skip", key)
 			return nil
 		}
@@ -1292,11 +1292,11 @@ func (c *Controller) handleUpdateIptablesSnatRule(key string) error {
 		}
 		// If Pod started before the redo timestamp, it has not restarted since
 		// the redo was marked — iptables rules are still intact, skip re-creation.
-		snatRedo, _ := time.ParseInLocation("2006-01-02T15:04:05", cachedSnat.Status.Redo, time.Local)
+		snatRedo, parseErr := time.ParseInLocation("2006-01-02T15:04:05", cachedSnat.Status.Redo, time.Local)
 		if len(gwPod.Status.ContainerStatuses) == 0 || gwPod.Status.ContainerStatuses[0].State.Running == nil {
 			return fmt.Errorf("snat %s: gateway pod container not running, will retry redo", key)
 		}
-		if gwPod.Status.ContainerStatuses[0].State.Running.StartedAt.Before(&metav1.Time{Time: snatRedo}) {
+		if parseErr == nil && gwPod.Status.ContainerStatuses[0].State.Running.StartedAt.Before(&metav1.Time{Time: snatRedo}) {
 			klog.V(3).Infof("snat %s: pod started before redo mark, rules intact, skip", key)
 			return nil
 		}
@@ -2069,7 +2069,7 @@ func (c *Controller) redoSnat(key, redo string, eipReady bool) error {
 
 // createFipInPod 向指定的 VPC NAT 网关 Pod 下发创建 FIP 规则指令（无状态模式下路由至 stateless-fip-add）。
 func (c *Controller) createFipInPod(dp, v4ip, internalIP string) error {
-	gwPod, err := c.getNatGwPod(dp, c.natGwNamespaceByName(dp))
+	pods, err := c.natGwRulePods(dp, c.natGwNamespaceByName(dp))
 	if err != nil {
 		klog.Error(err)
 		return err
@@ -2082,7 +2082,7 @@ func (c *Controller) createFipInPod(dp, v4ip, internalIP string) error {
 		klog.Errorf("gateway %s operation %s: %v", dp, natGwFipAdd, err)
 		return err
 	}
-	if err = c.execNatGwRulesInPods([]*corev1.Pod{gwPod}, operation, addRules); err != nil {
+	if err = c.execNatGwRulesInPods(pods, operation, addRules); err != nil {
 		klog.Errorf("failed to apply gateway %s EIP %s internalIP %s: %v", dp, v4ip, internalIP, err)
 		return err
 	}
@@ -2343,7 +2343,7 @@ func (c *Controller) deleteFipInPod(dp, v4ip, internalIP string) error {
 	if deleted {
 		return nil
 	}
-	gwPod, err := c.getNatGwPod(dp, c.natGwNamespaceByName(dp))
+	pods, err := c.natGwRulePods(dp, c.natGwNamespaceByName(dp))
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			klog.V(4).Infof("nat gw pod %s not found, will retry fip pod cleanup", dp)
@@ -2363,7 +2363,7 @@ func (c *Controller) deleteFipInPod(dp, v4ip, internalIP string) error {
 	if internalIP != "" {
 		rule = fmt.Sprintf("%s,%s", v4ip, internalIP)
 	}
-	if err = c.execNatGwRulesInPods([]*corev1.Pod{gwPod}, operation, []string{rule}); err != nil {
+	if err = c.execNatGwRulesInPods(pods, operation, []string{rule}); err != nil {
 		klog.Errorf("failed to apply gateway %s EIP %s: %v", dp, v4ip, err)
 		return err
 	}
@@ -2373,7 +2373,7 @@ func (c *Controller) deleteFipInPod(dp, v4ip, internalIP string) error {
 // createDnatInPod 向指定的 VPC NAT 网关 Pod 下发创建 DNAT 规则指令（无状态模式下规整端口并路由至 stateless-dnat-add）。
 func (c *Controller) createDnatInPod(dp, protocol, v4ip, internalIP, externalPort, internalPort string) error {
 	protocol = strings.ToLower(protocol)
-	gwPod, err := c.getNatGwPod(dp, c.natGwNamespaceByName(dp))
+	pods, err := c.natGwRulePods(dp, c.natGwNamespaceByName(dp))
 	if err != nil {
 		klog.Errorf("failed to get nat gw pod, %v", err)
 		return err
@@ -2387,7 +2387,7 @@ func (c *Controller) createDnatInPod(dp, protocol, v4ip, internalIP, externalPor
 	rule := fmt.Sprintf("%s,%s,%s,%s,%s", v4ip, externalPort, protocol, internalIP, internalPort)
 	addRules = append(addRules, rule)
 
-	if err = c.execNatGwRulesInPods([]*corev1.Pod{gwPod}, operation, addRules); err != nil {
+	if err = c.execNatGwRulesInPods(pods, operation, addRules); err != nil {
 		klog.Errorf("failed to apply gateway %s EIP %s:%s protocol %s backend %s:%s: %v", dp, v4ip, externalPort, protocol, internalIP, internalPort, err)
 		return err
 	}
@@ -2408,7 +2408,7 @@ func (c *Controller) deleteDnatInPod(dp, protocol, v4ip, externalPort, internalI
 	if deleted {
 		return nil
 	}
-	gwPod, err := c.getNatGwPod(dp, c.natGwNamespaceByName(dp))
+	pods, err := c.natGwRulePods(dp, c.natGwNamespaceByName(dp))
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			klog.V(4).Infof("nat gw pod %s not found, will retry dnat pod cleanup", dp)
@@ -2429,7 +2429,7 @@ func (c *Controller) deleteDnatInPod(dp, protocol, v4ip, externalPort, internalI
 	if internalIP != "" && internalPort != "" {
 		rule = fmt.Sprintf("%s,%s,%s,%s,%s", v4ip, externalPort, protocol, internalIP, internalPort)
 	}
-	if err = c.execNatGwRulesInPods([]*corev1.Pod{gwPod}, operation, []string{rule}); err != nil {
+	if err = c.execNatGwRulesInPods(pods, operation, []string{rule}); err != nil {
 		klog.Errorf("failed to apply gateway %s EIP %s:%s protocol %s: %v", dp, v4ip, externalPort, protocol, err)
 		return err
 	}

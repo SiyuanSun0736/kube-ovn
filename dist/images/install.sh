@@ -837,6 +837,12 @@ spec:
                   description: |-
                     Namespace where the NAT gateway StatefulSet/Pod will be created.
                     If empty, defaults to the kube-ovn controller's own namespace (typically kube-system).
+                replicas:
+                  type: integer
+                  format: int32
+                  minimum: 1
+                  default: 1
+                  description: Number of nodes serving the stateless routed gateway.
                 lanIp:
                   type: string
                   description: LAN IP address for the NAT gateway. This field is immutable after creation.

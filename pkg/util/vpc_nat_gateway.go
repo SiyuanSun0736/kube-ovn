@@ -57,6 +57,20 @@ func IsNftableLbSvcRecord(labels map[string]string) bool {
 	return labels[NftableLbSvcRecordLabel] == "true" && NftableLbSvcOwnerKey(labels) != ""
 }
 
+// ValidateNatGwReplicas checks the networking requirements shared by admission and reconciliation.
+func ValidateNatGwReplicas(gw *kubeovnv1.VpcNatGateway) error {
+	if gw.Spec.Replicas < 0 {
+		return fmt.Errorf("gateway %s: invalid replicas %d", gw.Name, gw.Spec.Replicas)
+	}
+	if gw.Spec.Replicas <= 1 {
+		return nil
+	}
+	if gw.Annotations[NatGwRoutedNADAnnotation] == "" || gw.Spec.DataplaneMode != NatDataplaneModeStatelessNft || gw.Spec.LanIP != "" {
+		return fmt.Errorf("gateway %s: multiple replicas require a routed NAD, stateless-nft and per-pod LAN IP allocation", gw.Name)
+	}
+	return nil
+}
+
 // GenNatGwName returns the full name of a NAT gateway StatefulSet/Deployment
 func GenNatGwName(name string) string {
 	return GenNatGwNameWithPrefix(VpcNatGwNamePrefix, name)

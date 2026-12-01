@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 
@@ -25,8 +26,19 @@ func routedIdentity(prefix netip.Prefix, network string, args *skel.CmdArgs) (st
 	return fmt.Sprintf("korv%x", ip), fmt.Sprintf("kube-ovn:routed:%x", owner)
 }
 
+func routedAttachmentPrefix(args *skel.CmdArgs, conf *netconf.NetConf) (netip.Prefix, error) {
+	if conf.RoutedVeth.PoolCIDR == "" {
+		return conf.RoutedPrefix()
+	}
+	pod, err := parseValueFromArgs("K8S_POD_NAME", args.Args)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return conf.RoutedPodPrefix(pod)
+}
+
 func deleteRoutedVeth(args *skel.CmdArgs, conf *netconf.NetConf) error {
-	prefix, err := conf.RoutedPrefix()
+	prefix, err := routedAttachmentPrefix(args, conf)
 	if err != nil {
 		return err
 	}
@@ -57,7 +69,7 @@ func cmdCheck(args *skel.CmdArgs) error {
 }
 
 func routedVethResult(args *skel.CmdArgs, conf *netconf.NetConf, add bool) (*current.Result, error) {
-	prefix, err := conf.RoutedPrefix()
+	prefix, err := routedAttachmentPrefix(args, conf)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +94,11 @@ func routedVethResult(args *skel.CmdArgs, conf *netconf.NetConf, add bool) (*cur
 		attrs.MTU = mtu
 		pair := netlink.NewVeth(attrs)
 		pair.PeerName = args.IfName
-		pair.PeerNamespace = netlink.NsFd(sandbox.Fd())
+		fd := sandbox.Fd()
+		if fd > math.MaxInt {
+			return nil, fmt.Errorf("invalid namespace fd for %s", args.Netns)
+		}
+		pair.PeerNamespace = netlink.NsFd(fd)
 		pair.PeerMTU = uint32(mtu) // #nosec G115 -- RoutedPrefix validated the MTU.
 		if err = netlink.LinkAdd(pair); err != nil {
 			return nil, fmt.Errorf("create %s for sandbox %s: %w", name, args.ContainerID, err)

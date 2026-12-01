@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"strings"
 
 	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -127,4 +130,32 @@ func natGwVethPairTCRedirectTarget(pod *corev1.Pod, provider, networkName string
 		return TCRedirectTarget{}, fmt.Errorf("invalid veth-pair target for pod %s/%s (%s) with alias %q", pod.Namespace, pod.Name, networkName, alias)
 	}
 	return target, nil
+}
+
+// routedEIPReachable checks the exact host route and the attachment carrying it.
+func routedEIPReachable(pod *corev1.Pod, vip string) bool {
+	peer, err := util.RoutedGatewayPeer(pod)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(vip).To4()
+	if ip == nil {
+		return false
+	}
+	dst := &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Dst: dst, Table: unix.RT_TABLE_MAIN, Protocol: util.RoutedEIPProtocol}, netlink.RT_FILTER_DST|netlink.RT_FILTER_TABLE|netlink.RT_FILTER_PROTOCOL)
+	if err != nil {
+		return false
+	}
+	want := fmt.Sprintf("korv%x", netip.PrefixFrom(peer, 30).Masked().Addr().As4())
+	for _, r := range routes {
+		if !r.Gw.Equal(peer.AsSlice()) {
+			continue
+		}
+		link, err := netlink.LinkByIndex(r.LinkIndex)
+		if err == nil && link.Type() == "veth" && link.Attrs().MasterIndex == 0 && link.Attrs().Name == want && link.Attrs().Flags&net.FlagUp != 0 && strings.HasPrefix(link.Attrs().Alias, "kube-ovn:routed:") {
+			return true
+		}
+	}
+	return false
 }

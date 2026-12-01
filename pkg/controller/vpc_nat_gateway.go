@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +35,6 @@ import (
 var (
 	vpcNatEnabled   = "unknown"
 	VpcNatCmVersion = ""
-	natGwCreatedAT  = ""
 )
 
 const (
@@ -622,7 +622,7 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// WARNING: Updating the StatefulSet Pod template triggers NAT GW Pod recreation.
 	// TODO: support hot update of runtime Pod annotations directly via patch
 	routedNADChanged := oldSts.Spec.Template.Annotations[util.NatGwRoutedNADAnnotation] != newSts.Spec.Template.Annotations[util.NatGwRoutedNADAnnotation]
-	if gwChanged || needRestartRecovery || routedNADChanged {
+	if gwChanged || needRestartRecovery || routedNADChanged || !ptr.Equal(oldSts.Spec.Replicas, newSts.Spec.Replicas) {
 		podTemplateChanged := !reflect.DeepEqual(oldSts.Spec.Template, newSts.Spec.Template)
 		klog.Warningf("updating NAT gateway StatefulSet %s/%s: gateway spec changed=%t, restart recovery=%t, container restart count=%d, pod template changed=%t; a changed pod template triggers Pod recreation",
 			newSts.Namespace, newSts.Name, gwChanged, needRestartRecovery, natGwPodContainerRestartCount, podTemplateChanged)
@@ -748,13 +748,25 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 
 	// subnet for vpc-nat-gw has been checked when create vpc-nat-gw
 
-	pod, err := c.getNatGwPod(key, c.natGwNamespace(gw))
+	pods, err := c.natGwRulePods(key, c.natGwNamespace(gw))
 	if err != nil {
-		err := fmt.Errorf("failed to get nat gw %s pod: %w", gw.Name, err)
-		klog.Error(err)
 		return err
 	}
+	var firstErr error
+	for _, pod := range pods {
+		if err := c.initNatGwPod(gw, pod, dataplaneMode); err != nil {
+			klog.Errorf("initialize gateway %s pod %s/%s: %v", key, pod.Namespace, pod.Name, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
 
+func (c *Controller) initNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod, dataplaneMode string) error {
+	key := gw.Name
+	var err error
 	if pod.Status.Phase != corev1.PodRunning {
 		time.Sleep(10 * time.Second)
 		err = fmt.Errorf("failed to init vpc nat gateway %s, pod is not ready", key)
@@ -765,8 +777,6 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 	if _, hasInit := pod.Annotations[util.VpcNatGatewayInitAnnotation]; hasInit {
 		return nil
 	}
-	natGwCreatedAT = pod.CreationTimestamp.Format("2006-01-02T15:04:05")
-	klog.V(3).Infof("nat gw pod '%s' inited at %s", key, natGwCreatedAT)
 	// During initialization, when KubeOVN is running on non primary cni mode, we need to ensure the NAT gateway interfaces
 	// are properly configured. We extract the interfaces from the runtime Pod annotations (network-status).
 	var interfaces []string
@@ -896,7 +906,8 @@ func (c *Controller) handleUpdateVpcFloatingIP(natGwKey string) error {
 	klog.Infof("handle update vpc fip %s", natGwKey)
 
 	// refresh exist fips
-	if err := c.initCreateAt(natGwKey); err != nil {
+	natGwCreatedAT, err := c.natGwReplayToken(natGwKey)
+	if err != nil {
 		err = fmt.Errorf("failed to init nat gw pod '%s' create at, %w", natGwKey, err)
 		klog.Error(err)
 		return err
@@ -931,7 +942,8 @@ func (c *Controller) handleUpdateVpcEip(natGwKey string) error {
 	klog.Infof("handle update vpc eip %s", natGwKey)
 
 	// refresh exist fips
-	if err := c.initCreateAt(natGwKey); err != nil {
+	natGwCreatedAT, err := c.natGwReplayToken(natGwKey)
+	if err != nil {
 		err = fmt.Errorf("failed to init nat gw pod '%s' create at, %w", natGwKey, err)
 		klog.Error(err)
 		return err
@@ -964,7 +976,8 @@ func (c *Controller) handleUpdateVpcSnat(natGwKey string) error {
 	klog.Infof("handle update vpc snat %s", natGwKey)
 
 	// refresh exist snats
-	if err := c.initCreateAt(natGwKey); err != nil {
+	natGwCreatedAT, err := c.natGwReplayToken(natGwKey)
+	if err != nil {
 		err = fmt.Errorf("failed to init nat gw pod '%s' create at, %w", natGwKey, err)
 		klog.Error(err)
 		return err
@@ -998,7 +1011,8 @@ func (c *Controller) handleUpdateVpcDnat(natGwKey string) error {
 	klog.Infof("handle update vpc dnat %s", natGwKey)
 
 	// refresh exist dnats
-	if err := c.initCreateAt(natGwKey); err != nil {
+	natGwCreatedAT, err := c.natGwReplayToken(natGwKey)
+	if err != nil {
 		err = fmt.Errorf("failed to init nat gw pod '%s' create at, %w", natGwKey, err)
 		klog.Error(err)
 		return err
@@ -1084,13 +1098,23 @@ func (c *Controller) handleUpdateNatGwSubnetRoute(natGwKey string) error {
 	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(natGwKey) }()
 	klog.Infof("handle update subnet route for nat gateway %s", natGwKey)
 
-	pod, err := c.getNatGwPod(natGwKey, c.natGwNamespace(gw))
+	pods, err := c.natGwRulePods(natGwKey, c.natGwNamespace(gw))
 	if err != nil {
-		err = fmt.Errorf("failed to get nat gw '%s' pod, %w", natGwKey, err)
-		klog.Error(err)
 		return err
 	}
+	var firstErr error
+	for _, pod := range pods {
+		if err := c.syncNatGwPodSubnetRoutes(gw, pod); err != nil {
+			klog.Errorf("sync subnet routes for gateway %s pod %s/%s: %v", gw.Name, pod.Namespace, pod.Name, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
 
+func (c *Controller) syncNatGwPodSubnetRoutes(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod) error {
 	v4InternalGw, _, err := c.GetGwBySubnet(gw.Spec.Subnet)
 	if err != nil {
 		err = fmt.Errorf("failed to get gw, err: %w", err)
@@ -1389,6 +1413,9 @@ func (c *Controller) GetSubnetProvider(subnetName string) (string, error) {
 }
 
 func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1.StatefulSet, natGwPodContainerRestartCount int32) (*v1.StatefulSet, error) {
+	if err := util.ValidateNatGwReplicas(gw); err != nil {
+		return nil, err
+	}
 	externalNadNamespace, externalNadName, err := c.getExternalSubnetNad(gw)
 	if err != nil {
 		klog.Errorf("failed to get gw external subnet nad: %v", err)
@@ -1517,7 +1544,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 			Labels:    labels,
 		},
 		Spec: v1.StatefulSetSpec{
-			Replicas: ptr.To(int32(1)),
+			Replicas: ptr.To(max(int32(1), gw.Spec.Replicas)),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: labels,
 			},
@@ -1558,6 +1585,15 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 				Type: v1.RollingUpdateStatefulSetStrategyType,
 			},
 		},
+	}
+
+	if gw.Spec.Replicas > 1 {
+		affinity := gw.Spec.Affinity.DeepCopy()
+		if affinity.PodAntiAffinity == nil {
+			affinity.PodAntiAffinity = &corev1.PodAntiAffinity{}
+		}
+		affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution = append(affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, corev1.PodAffinityTerm{LabelSelector: &metav1.LabelSelector{MatchLabels: labels}, TopologyKey: corev1.LabelHostname})
+		sts.Spec.Template.Spec.Affinity = affinity
 	}
 
 	// BGP speaker is enabled on this instance, add a BGP speaker to the statefulset
@@ -1630,6 +1666,12 @@ func (c *Controller) natGwExternalEnv(gw *kubeovnv1.VpcNatGateway, annotations m
 		var config netconf.NetConf
 		if err = json.Unmarshal([]byte(nad.Spec.Config), &config); err == nil {
 			_, err = config.RoutedPrefix()
+			if err == nil && gw.Spec.Replicas > 1 {
+				if config.RoutedVeth.PoolCIDR == "" {
+					return nil, fmt.Errorf("gateway %s: routed NAD %s/%s requires a transport pool for %d replicas", gw.Name, ns, name, gw.Spec.Replicas)
+				}
+				_, err = config.RoutedPodPrefix(fmt.Sprintf("%s-%d", util.GenNatGwName(gw.Name), gw.Spec.Replicas-1))
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("gateway %s: routed NAD %s/%s: %w", gw.Name, ns, name, err)
@@ -1714,6 +1756,22 @@ func (c *Controller) cleanUpVpcNatGw() error {
 	return nil
 }
 
+// natGwRulePods keeps legacy single-instance behavior and fans routed replica rules out to all running members.
+func (c *Controller) natGwRulePods(name, namespace string) ([]*corev1.Pod, error) {
+	gw, err := c.vpcNatGatewayLister.Get(name)
+	if err != nil {
+		return nil, err
+	}
+	if gw.Spec.Replicas > 1 {
+		return c.getNatGwPods(name, namespace, false)
+	}
+	pod, err := c.getNatGwPod(name, namespace)
+	if err != nil {
+		return nil, err
+	}
+	return []*corev1.Pod{pod}, nil
+}
+
 func (c *Controller) getNatGwPod(name, namespace string) (*corev1.Pod, error) {
 	selector := labels.Set{"app": util.GenNatGwName(name), util.VpcNatGatewayLabel: "true"}.AsSelector()
 	pods, err := c.podsLister.Pods(namespace).List(selector)
@@ -1725,6 +1783,18 @@ func (c *Controller) getNatGwPod(name, namespace string) (*corev1.Pod, error) {
 	case len(pods) == 0:
 		return nil, k8serrors.NewNotFound(v1.Resource("pod"), name)
 	case len(pods) != 1:
+		if gw, err := c.vpcNatGatewayLister.Get(name); err == nil && gw.Spec.Replicas > 1 {
+			var newest *corev1.Pod
+			for _, p := range pods {
+				if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && (newest == nil || newest.CreationTimestamp.Before(&p.CreationTimestamp)) {
+					newest = p
+				}
+			}
+			if newest != nil {
+				return newest, nil
+			}
+			return nil, fmt.Errorf("gateway %s/%s has no running replica", namespace, name)
+		}
 		time.Sleep(5 * time.Second)
 		return nil, errors.New("too many pod")
 	case pods[0].Status.Phase != corev1.PodRunning:
@@ -1820,22 +1890,39 @@ func (c *Controller) getNatGwPods(name, namespace string, allPods bool) ([]*core
 	return activePods, nil
 }
 
-func (c *Controller) initCreateAt(key string) (err error) {
-	if natGwCreatedAT != "" {
-		return nil
-	}
+// natGwReplayToken changes when a member finishes initialization, even if a newer sibling is already running.
+func (c *Controller) natGwReplayToken(key string) (string, error) {
 	gw, err := c.vpcNatGatewayLister.Get(key)
 	if err != nil {
-		klog.Error(err)
-		return err
+		return "", err
 	}
-	pod, err := c.getNatGwPod(key, c.natGwNamespace(gw))
+	if gw.Spec.Replicas > 1 {
+		pods, err := c.listNatGwPods(gw)
+		if err != nil {
+			return "", err
+		}
+		return natGwMemberReplayToken(pods)
+	}
+	pod, err := c.getNatGwPod(key, c.natGwNamespaceByName(key))
 	if err != nil {
-		klog.Error(err)
-		return err
+		return "", err
 	}
-	natGwCreatedAT = pod.CreationTimestamp.Format("2006-01-02T15:04:05")
-	return nil
+	return pod.CreationTimestamp.Format("2006-01-02T15:04:05"), nil
+}
+
+func natGwMemberReplayToken(pods []*corev1.Pod) (string, error) {
+	var ids []string
+	for _, p := range pods {
+		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning || p.Annotations[util.VpcNatGatewayInitAnnotation] != "true" {
+			continue
+		}
+		ids = append(ids, string(p.UID))
+	}
+	if len(ids) == 0 {
+		return "", errors.New("no initialized gateway replica")
+	}
+	slices.Sort(ids)
+	return fmt.Sprintf("members-%x", sha256.Sum256([]byte(strings.Join(ids, ",")))), nil
 }
 
 func (c *Controller) updateCrdNatGwLabels(key, qos string) error {

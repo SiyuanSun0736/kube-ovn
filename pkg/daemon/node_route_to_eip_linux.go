@@ -661,6 +661,16 @@ func (c *Controller) syncIptablesEipRoute(info eipRouteInfo) error {
 		return nil
 	}
 
+	// Routed attachments have a dedicated host peer and a gateway route.
+	ns := eip.Spec.Namespace
+	if ns == "" {
+		ns = c.config.PodNamespace
+	}
+	pod, err := c.podsLister.Pods(ns).Get(util.GenNatGwPodName(eip.Spec.NatGwDp))
+	if err == nil && pod.Annotations[util.NatGwRoutedNADAnnotation] != "" {
+		return nil
+	}
+
 	// Add IPv4 route via macvlan sub-interface
 	if err := addEIPRoute(info.v4ip, info.macvlanName); err != nil {
 		klog.Errorf("failed to add IPv4 route for iptables-eip %s (V4ip=%s, macvlan=%s): %v", info.eipName, info.v4ip, info.macvlanName, err)

@@ -619,12 +619,12 @@ func (c *Controller) GetEip(eipName string) (*kubeovnv1.IptablesEIP, error) {
 }
 
 func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
-	gwPod, err := c.getNatGwPod(dp, ns)
+	pods, err := c.natGwRulePods(dp, ns)
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
-	return c.execNatGwRules(gwPod, natGwEipAdd, []string{addrV4})
+	return c.execNatGwRulesInPods(pods, natGwEipAdd, []string{addrV4})
 }
 
 // natGwDataPlaneGone reports whether the gateway has no data plane left to clean up, so an
@@ -670,7 +670,7 @@ func (c *Controller) deleteEipInPod(dp, v4Cidr, ns string) error {
 	if deleted {
 		return nil
 	}
-	gwPod, err := c.getNatGwPod(dp, ns)
+	pods, err := c.natGwRulePods(dp, ns)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			// Pod is temporarily absent (e.g. being recreated); retry quietly.
@@ -683,7 +683,7 @@ func (c *Controller) deleteEipInPod(dp, v4Cidr, ns string) error {
 	var delRules []string
 	rule := v4Cidr
 	delRules = append(delRules, rule)
-	if err = c.execNatGwRules(gwPod, natGwEipDel, delRules); err != nil {
+	if err = c.execNatGwRulesInPods(pods, natGwEipDel, delRules); err != nil {
 		klog.Error(err)
 		return err
 	}

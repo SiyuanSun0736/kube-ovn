@@ -42,6 +42,11 @@ type VpcNatGateway struct {
 }
 
 type VpcNatGatewaySpec struct {
+	// Replicas is the number of distinct nodes serving a stateless routed gateway.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=1
+	Replicas int32 `json:"replicas,omitempty"`
+
 	// Namespace where the NAT gateway StatefulSet/Pod will be created.
 	// If empty, defaults to the kube-ovn controller's own namespace (typically kube-system).
 	// +kubebuilder:validation:Optional
