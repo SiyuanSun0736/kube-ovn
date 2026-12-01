@@ -392,7 +392,7 @@ func (c *Controller) statelessReturnHops(v *ovn.Vpc, name string, sessions map[s
 	}
 	h := g.Status.HA
 	if h == nil {
-		if g.Spec.DataplaneMode != util.NatDataplaneModeStatelessNft || !e.Status.Ready {
+		if g.Spec.Replicas == 2 || g.Spec.DataplaneMode != util.NatDataplaneModeStatelessNft || !e.Status.Ready {
 			return nil, nil
 		}
 		p, err := c.haMemberPod(g, 0)

@@ -46,7 +46,6 @@ type VpcNatGatewaySpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=2
 	Replicas int32 `json:"replicas,omitempty"`
-	LanBFD   bool  `json:"lanBFD,omitempty"`
 	// Namespace where the NAT gateway StatefulSet/Pod will be created.
 	// If empty, defaults to the kube-ovn controller's own namespace (typically kube-system).
 	// +kubebuilder:validation:Optional

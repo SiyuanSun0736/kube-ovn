@@ -60,7 +60,7 @@ func (c *Controller) enqueueUpdateVpc(oldObj, newObj any) {
 			klog.Errorf("list NAT gateways for VPC %s BFD port change: %v", newVpc.Name, err)
 		}
 		for _, gw := range gws {
-			if gw.Spec.Vpc == newVpc.Name && gw.Spec.LanBFD && gw.DeletionTimestamp == nil {
+			if gw.Spec.Vpc == newVpc.Name && (gw.Spec.Replicas == 2 || gw.Status.HA != nil) && gw.DeletionTimestamp == nil {
 				c.enqueueAddOrUpdateVpcNatGwByName(gw.Name, "BFD port changed")
 			}
 		}

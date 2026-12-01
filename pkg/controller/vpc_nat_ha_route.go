@@ -37,23 +37,21 @@ func natGatewayBFDPeer(vpc *ovnv1.Vpc) string {
 const natHABFDOwner = "natgw-ha-vpc"
 
 func (c *Controller) bfdGatewayHop(vpc *ovnv1.Vpc, gw *ovnv1.VpcNatGateway, p *corev1.Pod, lan string, sessions map[string]string) (string, error) {
-	if gw.Spec.LanBFD {
-		peer := natGatewayBFDPeer(vpc)
-		if peer == "" || !slices.ContainsFunc(p.Spec.Containers, func(ct corev1.Container) bool {
-			return ct.Name == "bfdd" && slices.ContainsFunc(ct.Env, func(ev corev1.EnvVar) bool { return ev.Name == "BFD_PEER_IPS" && ev.Value == peer })
-		}) {
-			return "", nil
+	peer := natGatewayBFDPeer(vpc)
+	if peer == "" || !slices.ContainsFunc(p.Spec.Containers, func(ct corev1.Container) bool {
+		return ct.Name == "bfdd" && slices.ContainsFunc(ct.Env, func(ev corev1.EnvVar) bool { return ev.Name == "BFD_PEER_IPS" && ev.Value == peer })
+	}) {
+		return "", nil
+	}
+	if sessions[lan] == "" {
+		row, err := c.OVNNbClient.CreateBFD(vpc.Status.BFDPort.Name, lan, 1000, 1000, 3, map[string]string{natHABFDOwner: vpc.Name})
+		if err != nil {
+			return "", err
 		}
-		if sessions[lan] == "" {
-			row, err := c.OVNNbClient.CreateBFD(vpc.Status.BFDPort.Name, lan, 1000, 1000, 3, map[string]string{natHABFDOwner: vpc.Name})
-			if err != nil {
-				return "", err
-			}
-			if row.ExternalIDs[natHABFDOwner] != vpc.Name {
-				return "", fmt.Errorf("VPC %s gateway %s: BFD session %s for LAN %s already owned by another consumer", vpc.Name, gw.Name, row.UUID, lan)
-			}
-			sessions[lan] = row.UUID
+		if row.ExternalIDs[natHABFDOwner] != vpc.Name {
+			return "", fmt.Errorf("VPC %s gateway %s: BFD session %s for LAN %s already owned by another consumer", vpc.Name, gw.Name, row.UUID, lan)
 		}
+		sessions[lan] = row.UUID
 	}
 	return lan, nil
 }

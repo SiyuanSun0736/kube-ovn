@@ -499,6 +499,15 @@ func (v *ValidatingHook) ValidateVpcNatGW(ctx context.Context, gw *ovnv1.VpcNatG
 	if err := v.cache.Get(ctx, key, vpc); err != nil {
 		return err
 	}
+	if gw.Spec.Replicas == 2 {
+		if !vpc.Spec.BFDPort.IsEnabled() {
+			return fmt.Errorf("gateway %s: two replicas require an enabled IPv4 bfdPort on VPC %s", gw.Name, vpc.Name)
+		}
+		v4, _ := util.SplitStringIP(vpc.Spec.BFDPort.IP)
+		if v4 == "" {
+			return fmt.Errorf("gateway %s: two replicas require an IPv4 bfdPort address on VPC %s", gw.Name, vpc.Name)
+		}
+	}
 
 	if gw.Spec.Subnet == "" {
 		return errors.New("parameter \"subnet\" cannot be empty")

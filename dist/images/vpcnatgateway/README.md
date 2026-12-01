@@ -278,6 +278,9 @@ spec:
 ---
 # 自定义 Vpc，示例只匹配后端发往公网测试客户端的 TCP 回包。
 spec:
+  bfdPort:
+    enabled: true
+    ip: "10.20.0.254"
   policyRoutes:
     - priority: 21100
       match: 'ip4.src == 10.20.0.10 && tcp.src == 8080 && ip4.dst == 198.51.100.20'
@@ -285,7 +288,7 @@ spec:
       statelessEIP: public-web
 ```
 
-EIP 需要 BGP 宣告 annotation，`externalSubnet` 与网关一致。FIP 的回程策略无需匹配端口。`ha-probe-ip` 是专用 ICMP 探测端点。探测请求从业务 EIP 发出，经 `net1` 的永久邻居和 `onlink` 默认路由发送。端点需把 echo reply 直接送回请求端 `net1` 的 MAC，以便成员在发布 BGP 前验证自己的公网回程。端点地址应专用于探测，其 echo reply 会交给网关本地 socket。上联 MAC 变化时更新 `ha-next-hop-mac`，Controller 会重配两个 Pod 的邻居并重新探测。配置检查或探测失败的成员退出 BGP 和 OVN 回程。OVN 在没有可用成员时丢弃 `statelessEIP` 策略命中的回包。可配合 VPC IPv4 `bfdPort` 与 `lanBFD: true` 检查 LAN 路径。
+EIP 需要 BGP 宣告 annotation，`externalSubnet` 与网关一致。FIP 的回程策略无需匹配端口。`ha-probe-ip` 是专用 ICMP 探测端点。探测请求从业务 EIP 发出，经 `net1` 的永久邻居和 `onlink` 默认路由发送。端点需把 echo reply 直接送回请求端 `net1` 的 MAC，以便成员在发布 BGP 前验证自己的公网回程。端点地址应专用于探测，其 echo reply 会交给网关本地 socket。上联 MAC 变化时更新 `ha-next-hop-mac`，Controller 会重配两个 Pod 的邻居并重新探测。配置检查或探测失败的成员退出 BGP 和 OVN 回程。OVN 在没有可用成员时丢弃 `statelessEIP` 策略命中的回包。双副本自动启用 LAN BFD，要求 VPC 配置 IPv4 `bfdPort`。Controller 等待端口就绪，为两个 Pod 配置 `bfdd`，并给每个 OVN 回程下一跳关联 BFD 会话。
 
 扩容前确认现有 `-0` 也使用无默认公网地址的 NAD。扩容期间 `-0` 保留 LAN IP，`-1` 就绪后先接流。`status.ha.reason` 显示 `WaitingForUpstreamRoute` 时，在上联实际 FIB 确认该 `/32` 已使用 `-1` 所在节点作为下一跳，再把网关的 `ovn.kubernetes.io/ha-routed-eip` 设为当前业务 EIP。Controller 随后切换 `-0`，两端接流后状态变为 `Ready`。从零创建双副本网关时直接使用路由模式。
 

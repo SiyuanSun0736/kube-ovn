@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 	ovn "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -118,6 +120,49 @@ func TestHAGatewayAllocatesOnlyLANAddresses(t *testing.T) {
 	}
 }
 
+func TestHAStatefulSetRequiresBFD(t *testing.T) {
+	const peer = "10.0.0.254"
+	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "public"}, Spec: ovn.VpcNatGatewaySpec{
+		Namespace: "default", Vpc: "tenant", Subnet: "lan", LanIP: "10.0.0.2", ExternalSubnets: []string{"wan"}, NoDefaultEIP: true,
+	}}
+	lan := &ovn.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "lan"}, Spec: ovn.SubnetSpec{Provider: util.OvnProvider, Gateway: "10.0.0.1"}}
+	wan := &ovn.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "wan"}, Spec: ovn.SubnetSpec{Provider: "wan.default.ovn"}}
+	for _, tc := range []struct {
+		name     string
+		replicas int32
+		ready    bool
+	}{
+		{"single replica", 1, false},
+		{"two replicas wait for BFD port", 2, false},
+		{"two replicas enable BFD", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := g.DeepCopy()
+			gw.Spec.Replicas = tc.replicas
+			vpc := &ovn.Vpc{ObjectMeta: metav1.ObjectMeta{Name: gw.Spec.Vpc}, Spec: ovn.VpcSpec{BFDPort: &ovn.BFDPort{Enabled: true, IP: peer}}}
+			if tc.ready {
+				vpc.Status.BFDPort = ovn.BFDPortStatus{Name: "bfd@tenant", IP: peer}
+			}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*ovn.Subnet{lan, wan}, Vpcs: []*ovn.Vpc{vpc}})
+			require.NoError(t, err)
+			sts, err := fc.fakeController.genNatGwStatefulSet(gw, nil, 0)
+			if tc.replicas == 2 && !tc.ready {
+				require.ErrorContains(t, err, "requires a ready IPv4 VPC bfdPort")
+				return
+			}
+			require.NoError(t, err)
+			idx := slices.IndexFunc(sts.Spec.Template.Spec.Containers, func(c core.Container) bool { return c.Name == "bfdd" })
+			if tc.replicas == 1 {
+				require.Equal(t, -1, idx)
+				return
+			}
+			require.NotEqual(t, -1, idx)
+			require.Contains(t, sts.Spec.Template.Spec.Containers[idx].Env, core.EnvVar{Name: "BFD_PEER_IPS", Value: peer})
+			require.Contains(t, sts.Spec.Template.Annotations[fmt.Sprintf(util.RoutesAnnotationTemplate, util.OvnProvider)], peer+"/32")
+		})
+	}
+}
+
 func TestHAExpansionRequiresWANWithoutIPAM(t *testing.T) {
 	g := &ovn.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: "public"}, Spec: ovn.VpcNatGatewaySpec{
 		Replicas: 2, Namespace: "default", Subnet: "lan", ExternalSubnets: []string{"wan"}, NoDefaultEIP: true,
@@ -180,13 +225,29 @@ func TestHAStatelessPolicySurvivesPrimaryLoss(t *testing.T) {
 		util.NatGatewayServingAck: util.NatGatewayServingToken(g, q, g.Status.HA),
 		util.NatGatewayHAARPGuard: fmt.Sprintf("%s|72|%d", util.NatGatewayInstance(q), time.Now().Unix()),
 	}
-	v := &ovn.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}, Spec: ovn.VpcSpec{PolicyRoutes: []*ovn.PolicyRoute{{Priority: 21100, Match: "ip4.src == 10.0.0.8", Action: ovn.PolicyRouteActionReroute, StatelessEIP: e.Name}}}}
+	const peer = "10.0.0.254"
+	q.Spec.Containers = []core.Container{vpcEgressGatewayContainerBFDD("test", peer, 1000, 1000, 3)}
+	v := &ovn.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: "tenant"},
+		Spec: ovn.VpcSpec{
+			BFDPort:      &ovn.BFDPort{Enabled: true, IP: peer},
+			PolicyRoutes: []*ovn.PolicyRoute{{Priority: 21100, Match: "ip4.src == 10.0.0.8", Action: ovn.PolicyRouteActionReroute, StatelessEIP: e.Name}},
+		},
+		Status: ovn.VpcStatus{BFDPort: ovn.BFDPortStatus{Name: "bfd@tenant", IP: peer}},
+	}
 	for _, tc := range []struct {
 		name    string
 		restart bool
 		noTC    bool
 		noGuard bool
-	}{{"only secondary", false, false, false}, {"secondary restarted before replay", true, false, false}, {"TC not ready", false, true, false}, {"ARP guard not ready", false, false, true}} {
+		noBFD   bool
+	}{
+		{name: "only secondary"},
+		{name: "secondary restarted before replay", restart: true},
+		{name: "TC not ready", noTC: true},
+		{name: "ARP guard not ready", noGuard: true},
+		{name: "BFD sidecar missing", noBFD: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := q.DeepCopy()
 			if tc.restart {
@@ -198,17 +259,29 @@ func TestHAStatelessPolicySurvivesPrimaryLoss(t *testing.T) {
 			if tc.noGuard {
 				delete(pod.Annotations, util.NatGatewayHAARPGuard)
 			}
+			if tc.noBFD {
+				pod.Spec.Containers = nil
+			}
 			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*ovn.VpcNatGateway{g}, IptablesEIPs: []*ovn.IptablesEIP{e}, Pods: []*core.Pod{pod}})
 			require.NoError(t, err)
-			routes, err := fc.fakeController.resolveStatelessPolicies(v, map[string]string{})
+			wantDrop := tc.restart || tc.noTC || tc.noGuard || tc.noBFD
+			owner := map[string]string{natHABFDOwner: v.Name}
+			if !wantDrop {
+				fc.mockOvnClient.EXPECT().CreateBFD(v.Status.BFDPort.Name, "10.0.0.3", 1000, 1000, 3, owner).
+					Return(&ovnnb.BFD{UUID: "bfd-b", ExternalIDs: owner}, nil)
+			}
+			sessions := map[string]string{}
+			routes, err := fc.fakeController.resolveStatelessPolicies(v, sessions)
 			require.NoError(t, err)
 			require.Empty(t, v.Spec.PolicyRoutes[0].NextHopIP)
-			if tc.restart || tc.noTC || tc.noGuard {
+			if wantDrop {
 				require.Equal(t, ovn.PolicyRouteActionDrop, routes[0].Action)
 				require.Empty(t, routes[0].NextHopIP)
+				require.Empty(t, sessions)
 			} else {
 				require.Equal(t, ovn.PolicyRouteActionReroute, routes[0].Action)
 				require.Equal(t, "10.0.0.3", routes[0].NextHopIP)
+				require.Equal(t, []string{"bfd-b"}, statelessPolicySessions(routes[0], sessions))
 			}
 		})
 	}

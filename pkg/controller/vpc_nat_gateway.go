@@ -1477,7 +1477,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	}
 
 	var bfdPeer string
-	if gw.Spec.LanBFD {
+	if gw.Spec.Replicas == 2 {
 		vpc, err := c.vpcsLister.Get(gw.Spec.Vpc)
 		if err != nil {
 			return nil, err

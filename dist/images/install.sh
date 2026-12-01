@@ -911,8 +911,6 @@ spec:
                   default: 1
                   minimum: 1
                   maximum: 2
-                lanBFD:
-                  type: boolean
                 dataplaneMode:
                   type: string
                   enum:
