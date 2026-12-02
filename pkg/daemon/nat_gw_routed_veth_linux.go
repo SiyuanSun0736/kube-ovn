@@ -34,8 +34,9 @@ type routedVethWanConfig struct {
 }
 
 var (
-	routedVethMu          sync.Mutex
-	managedRoutedVethVIPs = make(map[string]routedVethManagedVIP)
+	routedVethMu           sync.Mutex
+	managedRoutedVethVIPs  = make(map[string]routedVethManagedVIP)
+	routedVethBootstrapped bool
 )
 
 func (c *Controller) reconcileNatGwRoutedVeth() {
@@ -63,6 +64,7 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 
 	desiredVIPs := make(map[string]routedVethManagedVIP)
 	activeTables := make(map[int]bool)
+	hadTransientError := false
 
 	for _, pod := range pods {
 		if pod.Spec.NodeName != c.config.NodeName || pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
@@ -74,18 +76,21 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 		natGwName := pod.Labels[util.VpcNatGatewayNameLabel]
 		if natGwName == "" {
 			klog.Errorf("routed-veth: NAT GW pod %s/%s missing label %s", pod.Namespace, pod.Name, util.VpcNatGatewayNameLabel)
+			hadTransientError = true
 			continue
 		}
 
 		wanCfg, err := c.resolveRoutedVethWanConfig(pod)
 		if err != nil {
 			klog.Errorf("routed-veth: invalid WAN config for pod %s/%s (gw=%s): %v", pod.Namespace, pod.Name, natGwName, err)
+			hadTransientError = true
 			continue
 		}
 
 		vips := eipsByGw[natGwName]
 		if err := c.reconcileRoutedVethPod(pod, wanCfg, vips); err != nil {
 			klog.Errorf("routed-veth: failed to reconcile pod %s/%s (gw=%s): %v", pod.Namespace, pod.Name, natGwName, err)
+			hadTransientError = true
 			continue
 		}
 
@@ -98,6 +103,12 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 		}
 	}
 
+	if hadTransientError {
+		// Skip stale VIP cleanup on transient pod reconcile errors to avoid flapping active rules/routes.
+		return
+	}
+
+	c.bootstrapManagedRoutedVethVIPs(activeTables)
 	cleanupStaleRoutedVethVIPs(desiredVIPs, activeTables)
 }
 
@@ -447,5 +458,50 @@ func cleanupUnusedWanTable(wanTable int) {
 	defaultDst := &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 	if err := netlink.RouteDel(&netlink.Route{Dst: defaultDst, Table: wanTable}); err != nil && !os.IsNotExist(err) {
 		klog.V(4).Infof("routed-veth: cleanup default route in table %d: %v", wanTable, err)
+	}
+}
+
+// bootstrapManagedRoutedVethVIPs seeds managedRoutedVethVIPs from existing kernel
+// policy rules on daemon startup so stale VIP rules/routes left before a restart
+// are cleaned up.
+func (c *Controller) bootstrapManagedRoutedVethVIPs(activeTables map[int]bool) {
+	routedVethMu.Lock()
+	if routedVethBootstrapped {
+		routedVethMu.Unlock()
+		return
+	}
+	routedVethBootstrapped = true
+	routedVethMu.Unlock()
+
+	rules, err := netlink.RuleList(netlink.FAMILY_V4)
+	if err != nil {
+		klog.Errorf("routed-veth: failed to list IPv4 policy rules during bootstrap on node %s: %v", c.config.NodeName, err)
+		return
+	}
+
+	routedVethMu.Lock()
+	defer routedVethMu.Unlock()
+	for _, r := range rules {
+		if r.Src == nil || r.Src.IP.To4() == nil {
+			continue
+		}
+		ones, bits := r.Src.Mask.Size()
+		if ones != 32 || bits != 32 {
+			continue
+		}
+		expectedPriority := r.Table
+		if expectedPriority >= 32766 {
+			expectedPriority = 10000 + (r.Table % 20000)
+		}
+		if !activeTables[r.Table] && (r.Table < 100 || r.Priority != expectedPriority) {
+			continue
+		}
+		vipStr := r.Src.IP.To4().String()
+		if _, exists := managedRoutedVethVIPs[vipStr]; !exists {
+			managedRoutedVethVIPs[vipStr] = routedVethManagedVIP{
+				wanTable: r.Table,
+				priority: r.Priority,
+			}
+		}
 	}
 }
