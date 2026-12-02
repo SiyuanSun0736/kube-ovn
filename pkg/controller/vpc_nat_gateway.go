@@ -1779,6 +1779,7 @@ func (c *Controller) applyNatGwSubnetWanDefaults(gw *kubeovnv1.VpcNatGateway, an
 	}
 
 	if externalSubnet.Spec.Vlan == "" || c.vlansLister == nil {
+		c.applyNatGwNadWanDefaults(externalSubnet, annotations)
 		return
 	}
 	vlan, err := c.vlansLister.Get(externalSubnet.Spec.Vlan)
@@ -1803,6 +1804,38 @@ func (c *Controller) applyNatGwSubnetWanDefaults(gw *kubeovnv1.VpcNatGateway, an
 		return
 	}
 	setAnnotationIfMissing(annotations, util.VpcNatGatewayWanDeviceAnnotation, deriveNatGwWanDevice(pn.Spec.DefaultInterface, vlan.Spec.ID))
+}
+
+func (c *Controller) applyNatGwNadWanDefaults(externalSubnet *kubeovnv1.Subnet, annotations map[string]string) {
+	if externalSubnet == nil || annotations == nil || c.netAttachLister == nil {
+		return
+	}
+	parts := strings.Split(externalSubnet.Spec.Provider, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return
+	}
+	nad, err := c.netAttachLister.NetworkAttachmentDefinitions(parts[1]).Get(parts[0])
+	if err != nil {
+		if !k8serrors.IsNotFound(err) {
+			klog.Warningf("failed to get NAD %s/%s for external subnet %s WAN defaults: %v", parts[1], parts[0], externalSubnet.Name, err)
+		}
+		return
+	}
+	var cfg struct {
+		Master string `json:"master"`
+	}
+	if err := json.Unmarshal([]byte(nad.Spec.Config), &cfg); err != nil {
+		klog.Warningf("failed to parse NAD %s/%s config for external subnet %s WAN defaults: %v", parts[1], parts[0], externalSubnet.Name, err)
+		return
+	}
+	master := strings.TrimSpace(cfg.Master)
+	if master == "" {
+		return
+	}
+	setAnnotationIfMissing(annotations, util.VpcNatGatewayWanDeviceAnnotation, master)
+	if vlanID, err := util.ExtractVlanIDFromInterface(master); err == nil && vlanID > 0 {
+		setAnnotationIfMissing(annotations, util.VpcNatGatewayWanTableAnnotation, strconv.Itoa(vlanID))
+	}
 }
 
 // getExternalSubnetNad returns the namespace and name of the NetworkAttachmentDefinition associated with
