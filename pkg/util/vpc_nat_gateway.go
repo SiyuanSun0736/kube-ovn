@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strconv"
 	"strings"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -140,6 +141,27 @@ func GenNatGwSelectors(selectors []string) map[string]string {
 // IsNatGwRoutedVethMode reports whether the annotations enable routed-veth external attachment mode.
 func IsNatGwRoutedVethMode(annotations map[string]string) bool {
 	return annotations[VpcNatGatewayExternalAttachmentModeAnnotation] == NatGwExternalAttachmentModeRoutedVeth
+}
+
+// IsValidRoutedVethWanTable reports whether table is a usable Linux routing table ID
+// outside reserved tables (0=unspec, 253=default, 254=main, 255=local).
+func IsValidRoutedVethWanTable(table int) bool {
+	return table > 0 && table != 253 && table != 254 && table != 255
+}
+
+// ParseRoutedVethWanTableFromDevice extracts a VLAN-derived WAN routing table ID from
+// a VLAN sub-interface name such as "bond0.2000".
+func ParseRoutedVethWanTableFromDevice(device string) (int, bool) {
+	dev := strings.TrimSpace(device)
+	idx := strings.LastIndexByte(dev, '.')
+	if idx <= 0 || idx == len(dev)-1 {
+		return 0, false
+	}
+	vlanID, err := strconv.Atoi(dev[idx+1:])
+	if err != nil || vlanID <= 0 || vlanID > 4094 || !IsValidRoutedVethWanTable(vlanID) {
+		return 0, false
+	}
+	return vlanID, true
 }
 
 // GetNatGwReplicas returns the desired StatefulSet replica count from gw.Spec.Replicas,
@@ -312,6 +334,9 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 		}
 		result[nadv1.NetworkAttachmentAnnot] = attachedNetworks
 		result[fmt.Sprintf(DefaultRouteAnnotationTemplate, p)] = "false"
+		if strings.TrimSpace(result[VpcNatGatewayExternalSubnetAnnotation]) == "" {
+			result[VpcNatGatewayExternalSubnetAnnotation] = GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)
+		}
 	} else {
 		attachedNetworks := fmt.Sprintf("%s/%s", externalNadNamespace, externalNadName)
 		if additionalNetworks != "" {

@@ -57,7 +57,9 @@ type Controller struct {
 	vpcsLister kubeovnlister.VpcLister
 	vpcsSynced cache.InformerSynced
 
-	macvlanSubnetQueue workqueue.TypedRateLimitingInterface[*subnetEvent]
+	macvlanSubnetQueue    workqueue.TypedRateLimitingInterface[*subnetEvent]
+	routedVethSubnetQueue workqueue.TypedRateLimitingInterface[*subnetEvent]
+	routedVethTriggerCh   chan struct{}
 
 	ovnEipsLister kubeovnlister.OvnEipLister
 	ovnEipsSynced cache.InformerSynced
@@ -148,7 +150,9 @@ func NewController(config *Configuration,
 		vpcsLister: vpcInformer.Lister(),
 		vpcsSynced: vpcInformer.Informer().HasSynced,
 
-		macvlanSubnetQueue: newTypedRateLimitingQueue[*subnetEvent]("MacvlanSubnet", nil),
+		macvlanSubnetQueue:    newTypedRateLimitingQueue[*subnetEvent]("MacvlanSubnet", nil),
+		routedVethSubnetQueue: newTypedRateLimitingQueue[*subnetEvent]("RoutedVethSubnet", nil),
+		routedVethTriggerCh:   make(chan struct{}, 1),
 
 		ovnEipsLister: ovnEipInformer.Lister(),
 		ovnEipsSynced: ovnEipInformer.Informer().HasSynced,
@@ -230,6 +234,7 @@ func NewController(config *Configuration,
 	}
 
 	if _, err = podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    controller.enqueueAddPod,
 		UpdateFunc: controller.enqueueUpdatePod,
 		DeleteFunc: controller.enqueueDeletePod,
 	}); err != nil {
@@ -246,14 +251,27 @@ func NewController(config *Configuration,
 	}); err != nil {
 		return nil, err
 	}
-	if config.EnableNodeLocalAccessVpcNatGwEIP {
-		if _, err = iptablesEipInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    controller.enqueueAddIptablesEip,
-			UpdateFunc: controller.enqueueUpdateIptablesEip,
-			DeleteFunc: controller.enqueueDeleteIptablesEip,
-		}); err != nil {
-			return nil, err
-		}
+	if _, err = iptablesEipInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			controller.triggerRoutedVethReconcile()
+			if config.EnableNodeLocalAccessVpcNatGwEIP {
+				controller.enqueueAddIptablesEip(obj)
+			}
+		},
+		UpdateFunc: func(oldObj, newObj any) {
+			controller.triggerRoutedVethReconcile()
+			if config.EnableNodeLocalAccessVpcNatGwEIP {
+				controller.enqueueUpdateIptablesEip(oldObj, newObj)
+			}
+		},
+		DeleteFunc: func(obj any) {
+			controller.triggerRoutedVethReconcile()
+			if config.EnableNodeLocalAccessVpcNatGwEIP {
+				controller.enqueueDeleteIptablesEip(obj)
+			}
+		},
+	}); err != nil {
+		return nil, err
 	}
 
 	if controller.vswitchClient, err = ovs.NewVswitchClient("unix:/var/run/openvswitch/db.sock", 1, 3); err != nil {
@@ -630,11 +648,25 @@ func subnetHasMacvlanMaster(obj any) bool {
 	return false
 }
 
+// subnetHasRoutedVethWanConfig reports whether a subnet carries WAN device/table metadata
+// for routed-veth outbound routing tables.
+func subnetHasRoutedVethWanConfig(obj any) bool {
+	if subnet, ok := obj.(*kubeovnv1.Subnet); ok {
+		return subnet.Annotations[util.VpcNatGatewayWanDeviceAnnotation] != "" ||
+			subnet.Annotations[util.NadMacvlanMasterAnnotation] != ""
+	}
+	return false
+}
+
 func (c *Controller) enqueueAddSubnet(obj any) {
 	event := &subnetEvent{newObj: obj}
 	c.subnetQueue.Add(event)
 	if c.config.EnableNodeLocalAccessVpcNatGwEIP && subnetHasMacvlanMaster(obj) {
 		c.macvlanSubnetQueue.Add(event)
+	}
+	if subnetHasRoutedVethWanConfig(obj) {
+		c.routedVethSubnetQueue.Add(event)
+		c.triggerRoutedVethReconcile()
 	}
 }
 
@@ -643,6 +675,10 @@ func (c *Controller) enqueueUpdateSubnet(oldObj, newObj any) {
 	c.subnetQueue.Add(event)
 	if c.config.EnableNodeLocalAccessVpcNatGwEIP && (subnetHasMacvlanMaster(oldObj) || subnetHasMacvlanMaster(newObj)) {
 		c.macvlanSubnetQueue.Add(event)
+	}
+	if subnetHasRoutedVethWanConfig(oldObj) || subnetHasRoutedVethWanConfig(newObj) {
+		c.routedVethSubnetQueue.Add(event)
+		c.triggerRoutedVethReconcile()
 	}
 }
 
@@ -666,6 +702,10 @@ func (c *Controller) enqueueDeleteSubnet(obj any) {
 	c.subnetQueue.Add(event)
 	if c.config.EnableNodeLocalAccessVpcNatGwEIP && subnetHasMacvlanMaster(subnet) {
 		c.macvlanSubnetQueue.Add(event)
+	}
+	if subnetHasRoutedVethWanConfig(subnet) {
+		c.routedVethSubnetQueue.Add(event)
+		c.triggerRoutedVethReconcile()
 	}
 }
 
@@ -699,6 +739,60 @@ func (c *Controller) processNextMacvlanSubnetItem() bool {
 		return true
 	}
 	return true
+}
+
+func (c *Controller) runRoutedVethSubnetWorker() {
+	for c.processNextRoutedVethSubnetItem() {
+	}
+}
+
+func (c *Controller) processNextRoutedVethSubnetItem() bool {
+	obj, shutdown := c.routedVethSubnetQueue.Get()
+	if shutdown {
+		return false
+	}
+
+	err := func(obj *subnetEvent) error {
+		defer c.routedVethSubnetQueue.Done(obj)
+		if err := c.reconcileRoutedVethSubnet(obj); err != nil {
+			c.routedVethSubnetQueue.AddRateLimited(obj)
+			return fmt.Errorf("error syncing routed-veth subnet %v: %w, requeuing", obj, err)
+		}
+		c.routedVethSubnetQueue.Forget(obj)
+		return nil
+	}(obj)
+	if err != nil {
+		utilruntime.HandleError(err)
+		return true
+	}
+	return true
+}
+
+func (c *Controller) triggerRoutedVethReconcile() {
+	if c.routedVethTriggerCh == nil {
+		return
+	}
+	select {
+	case c.routedVethTriggerCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Controller) runNatGwRoutedVethWorker(stopCh <-chan struct{}) {
+	c.reconcileNatGwRoutedVeth()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-c.routedVethTriggerCh:
+			c.reconcileNatGwRoutedVeth()
+		case <-ticker.C:
+			c.reconcileNatGwRoutedVeth()
+		}
+	}
 }
 
 func (c *Controller) enqueueAddService(obj any) {
@@ -775,10 +869,25 @@ func (c *Controller) processNextServiceWorkItem() bool {
 	return true
 }
 
+func (c *Controller) enqueueAddPod(obj any) {
+	pod, ok := obj.(*v1.Pod)
+	if !ok {
+		return
+	}
+	if isVpcNatGwPod(pod) && util.IsNatGwRoutedVethMode(pod.Annotations) {
+		c.triggerRoutedVethReconcile()
+	}
+}
+
 func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 	oldPod := oldObj.(*v1.Pod)
 	newPod := newObj.(*v1.Pod)
 	key := cache.MetaObjectToName(newPod).String()
+
+	if (isVpcNatGwPod(newPod) && util.IsNatGwRoutedVethMode(newPod.Annotations)) ||
+		(isVpcNatGwPod(oldPod) && util.IsNatGwRoutedVethMode(oldPod.Annotations)) {
+		c.triggerRoutedVethReconcile()
+	}
 
 	// Handle NAT GW pod update for EIP route management
 	if c.config.EnableNodeLocalAccessVpcNatGwEIP {
@@ -818,9 +927,6 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 }
 
 func (c *Controller) enqueueDeletePod(obj any) {
-	if !c.config.EnableNodeLocalAccessVpcNatGwEIP {
-		return
-	}
 	var pod *v1.Pod
 	switch t := obj.(type) {
 	case *v1.Pod:
@@ -836,7 +942,12 @@ func (c *Controller) enqueueDeletePod(obj any) {
 		klog.Warningf("unexpected type: %T", obj)
 		return
 	}
-	c.handleNatGwPodDelete(pod)
+	if isVpcNatGwPod(pod) && util.IsNatGwRoutedVethMode(pod.Annotations) {
+		c.triggerRoutedVethReconcile()
+	}
+	if c.config.EnableNodeLocalAccessVpcNatGwEIP {
+		c.handleNatGwPodDelete(pod)
+	}
 }
 
 func (c *Controller) runUpdatePodWorker() {
@@ -1023,6 +1134,7 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 	defer c.deleteProviderNetworkQueue.ShutDown()
 	defer c.subnetQueue.ShutDown()
 	defer c.macvlanSubnetQueue.ShutDown()
+	defer c.routedVethSubnetQueue.ShutDown()
 	defer c.serviceQueue.ShutDown()
 	defer c.updatePodQueue.ShutDown()
 	defer c.ipsecQueue.ShutDown()
@@ -1056,7 +1168,8 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 		go wait.Until(c.runIptablesEipDeleteWorker, time.Second, stopCh)
 		go wait.Until(c.loopEnsureMacvlanSubInterfaces, 5*time.Second, stopCh)
 	}
-	go wait.Until(c.reconcileNatGwRoutedVeth, 5*time.Second, stopCh)
+	go wait.Until(c.runRoutedVethSubnetWorker, time.Second, stopCh)
+	go c.runNatGwRoutedVethWorker(stopCh)
 	go wait.Until(c.runGateway, 3*time.Second, stopCh)
 	go wait.Until(c.loopEncapIPCheck, 3*time.Second, stopCh)
 	go wait.Until(c.ovnMetricsUpdate, 3*time.Second, stopCh)

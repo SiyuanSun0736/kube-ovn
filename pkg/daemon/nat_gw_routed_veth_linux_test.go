@@ -15,7 +15,29 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	listerv1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
+
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
+
+func resetRoutedVethState(t *testing.T) {
+	t.Helper()
+	routedVethMu.Lock()
+	managedRoutedVethEIPs = make(map[string]routedVethManagedEIP)
+	routedVethBootstrapped = false
+	routedVethMu.Unlock()
+	t.Cleanup(func() {
+		routedVethMu.Lock()
+		managedRoutedVethEIPs = make(map[string]routedVethManagedEIP)
+		routedVethBootstrapped = false
+		routedVethMu.Unlock()
+	})
+}
 
 func TestDeriveRoutedVethTransportPair(t *testing.T) {
 	_, reservedNet, err := net.ParseCIDR("169.254.192.0/18")
@@ -71,17 +93,185 @@ func TestRoutedVethRulePriority(t *testing.T) {
 	}
 }
 
-func resetRoutedVethState(t *testing.T) {
-	t.Helper()
-	routedVethMu.Lock()
-	managedRoutedVethEIPs = make(map[string]routedVethManagedEIP)
-	routedVethBootstrapped = false
-	routedVethMu.Unlock()
-	t.Cleanup(func() {
-		routedVethMu.Lock()
-		managedRoutedVethEIPs = make(map[string]routedVethManagedEIP)
-		routedVethBootstrapped = false
-		routedVethMu.Unlock()
+func TestResolveSubnetRoutedVethWanConfig(t *testing.T) {
+	t.Run("macvlan vlan subinterface derives device, gateway and table", func(t *testing.T) {
+		subnet := &kubeovnv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ext-vlan2000",
+				Annotations: map[string]string{
+					util.NadMacvlanMasterAnnotation: "bond0.2000",
+				},
+			},
+			Spec: kubeovnv1.SubnetSpec{
+				Gateway: "117.149.249.1",
+			},
+		}
+		cfg, managed, err := resolveSubnetRoutedVethWanConfig(subnet)
+		require.NoError(t, err)
+		require.True(t, managed)
+		require.NotNil(t, cfg)
+		assert.Equal(t, "bond0.2000", cfg.device)
+		assert.Equal(t, "117.149.249.1", cfg.gateway.String())
+		assert.Equal(t, 2000, cfg.table)
+		assert.Equal(t, 12000, cfg.priority)
+	})
+
+	t.Run("dual-stack gateway picks IPv4 and explicit wan annotations override", func(t *testing.T) {
+		subnet := &kubeovnv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ext-custom",
+				Annotations: map[string]string{
+					util.NadMacvlanMasterAnnotation:        "bond1",
+					util.VpcNatGatewayWanTableAnnotation:   "2005",
+					util.VpcNatGatewayWanGatewayAnnotation: "198.51.100.254",
+				},
+			},
+			Spec: kubeovnv1.SubnetSpec{
+				Gateway: "198.51.100.1,fd00::1",
+			},
+		}
+		cfg, managed, err := resolveSubnetRoutedVethWanConfig(subnet)
+		require.NoError(t, err)
+		require.True(t, managed)
+		assert.Equal(t, "bond1", cfg.device)
+		assert.Equal(t, "198.51.100.254", cfg.gateway.String())
+		assert.Equal(t, 2005, cfg.table)
+		assert.Equal(t, 12005, cfg.priority)
+	})
+
+	t.Run("plain macvlan without vlan suffix or explicit table is ignored", func(t *testing.T) {
+		subnet := &kubeovnv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ext-plain",
+				Annotations: map[string]string{
+					util.NadMacvlanMasterAnnotation: "bond1",
+				},
+			},
+			Spec: kubeovnv1.SubnetSpec{
+				Gateway: "198.51.100.1",
+			},
+		}
+		cfg, managed, err := resolveSubnetRoutedVethWanConfig(subnet)
+		require.NoError(t, err)
+		assert.False(t, managed)
+		assert.Nil(t, cfg)
+	})
+
+	t.Run("reserved linux table is rejected", func(t *testing.T) {
+		subnet := &kubeovnv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ext-reserved",
+				Annotations: map[string]string{
+					util.VpcNatGatewayWanDeviceAnnotation: "bond0",
+					util.VpcNatGatewayWanTableAnnotation:  "254",
+				},
+			},
+			Spec: kubeovnv1.SubnetSpec{
+				Gateway: "198.51.100.1",
+			},
+		}
+		_, managed, err := resolveSubnetRoutedVethWanConfig(subnet)
+		require.Error(t, err)
+		assert.True(t, managed)
+	})
+}
+
+func TestResolveRoutedVethWanConfigFallback(t *testing.T) {
+	nodeIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, nodeIndexer.Add(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-1",
+		},
+	}))
+
+	subnetIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, subnetIndexer.Add(&kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ext-vlan2002",
+			Annotations: map[string]string{
+				util.NadMacvlanMasterAnnotation: "bond0.2002",
+			},
+		},
+		Spec: kubeovnv1.SubnetSpec{
+			Gateway: "117.149.249.1",
+		},
+	}))
+
+	c := &Controller{
+		config:        &Configuration{NodeName: "node-1"},
+		nodesLister:   listerv1.NewNodeLister(nodeIndexer),
+		subnetsLister: kubeovnlister.NewSubnetLister(subnetIndexer),
+	}
+
+	t.Run("pod derives WAN config from external subnet annotation before any EIP exists", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vpc-nat-gw-ha-0",
+				Namespace: "kube-system",
+				Annotations: map[string]string{
+					util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+					util.VpcNatGatewayExternalSubnetAnnotation:         "ext-vlan2002",
+				},
+			},
+		}
+		cfg, err := c.resolveRoutedVethWanConfig(pod, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "bond0.2002", cfg.device)
+		assert.Equal(t, "117.149.249.1", cfg.gateway.String())
+		assert.Equal(t, 2002, cfg.table)
+		assert.Equal(t, 12002, cfg.priority)
+	})
+
+	t.Run("pod falls back to EIP external subnet when pod annotation absent", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vpc-nat-gw-legacy-0",
+				Namespace: "kube-system",
+				Annotations: map[string]string{
+					util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+				},
+			},
+		}
+		eips := []*kubeovnv1.IptablesEIP{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "eip-1"},
+				Spec:       kubeovnv1.IptablesEIPSpec{ExternalSubnet: "ext-vlan2002", V4ip: "117.149.249.10"},
+			},
+		}
+		cfg, err := c.resolveRoutedVethWanConfig(pod, eips)
+		require.NoError(t, err)
+		assert.Equal(t, "bond0.2002", cfg.device)
+		assert.Equal(t, "117.149.249.1", cfg.gateway.String())
+		assert.Equal(t, 2002, cfg.table)
+	})
+
+	t.Run("pod annotations override node and subnet defaults", func(t *testing.T) {
+		require.NoError(t, nodeIndexer.Update(&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "node-1",
+				Annotations: map[string]string{
+					util.VpcNatGatewayWanDeviceAnnotation:  "bond1.2003",
+					util.VpcNatGatewayWanGatewayAnnotation: "192.0.2.1",
+				},
+			},
+		}))
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vpc-nat-gw-override-0",
+				Namespace: "kube-system",
+				Annotations: map[string]string{
+					util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+					util.VpcNatGatewayExternalSubnetAnnotation:         "ext-vlan2002",
+					util.VpcNatGatewayWanDeviceAnnotation:              "bond2.2008",
+				},
+			},
+		}
+		cfg, err := c.resolveRoutedVethWanConfig(pod, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "bond2.2008", cfg.device)
+		assert.Equal(t, "192.0.2.1", cfg.gateway.String())
+		assert.Equal(t, 2008, cfg.table)
+		assert.Equal(t, 12008, cfg.priority)
 	})
 }
 
@@ -322,6 +512,95 @@ func TestRoutedVethBootstrapAndCleanupNetns(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, hasRule(rulesAfterCleanup, "192.0.2.90/32", 2002, 2002, routedVethNetlinkProtocol))
 		assert.True(t, hasRule(rulesAfterCleanup, "192.0.2.90/32", 2002, 2002, unix.RTPROT_UNSPEC))
+		return nil
+	})
+	require.NoError(t, err)
+}
+func TestRoutedVethSubnetOutboundAndCleanupNetns(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root privileges to create isolated netns")
+	}
+	resetRoutedVethState(t)
+
+	testNS, err := testutils.NewNS()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = testNS.Close()
+		_ = testutils.UnmountNS(testNS)
+	})
+
+	err = testNS.Do(func(_ ns.NetNS) error {
+		wanLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "dummy0.2000"}}
+		require.NoError(t, netlink.LinkAdd(wanLink))
+		require.NoError(t, netlink.LinkSetUp(wanLink))
+		require.NoError(t, netlink.AddrAdd(wanLink, &netlink.Addr{
+			IPNet: &net.IPNet{IP: net.ParseIP("198.51.100.2"), Mask: net.CIDRMask(24, 32)},
+		}))
+
+		// Pre-existing manual default route in another table must stay untouched.
+		require.NoError(t, netlink.RouteReplace(&netlink.Route{
+			LinkIndex: wanLink.Attrs().Index,
+			Dst:       &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			Gw:        net.ParseIP("198.51.100.254"),
+			Table:     20173,
+			Flags:     int(netlink.FLAG_ONLINK),
+			Protocol:  unix.RTPROT_STATIC,
+		}))
+
+		extSubnet := &kubeovnv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ext-vlan2000",
+				Annotations: map[string]string{
+					util.NadMacvlanMasterAnnotation: "dummy0.2000",
+				},
+			},
+			Spec: kubeovnv1.SubnetSpec{
+				Gateway: "198.51.100.1",
+			},
+		}
+
+		subnetIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, subnetIndexer.Add(extSubnet))
+		podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		eipIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+
+		c := &Controller{
+			config:             &Configuration{NodeName: "test-node"},
+			subnetsLister:      kubeovnlister.NewSubnetLister(subnetIndexer),
+			podsLister:         listerv1.NewPodLister(podIndexer),
+			iptablesEipsLister: kubeovnlister.NewIptablesEIPLister(eipIndexer),
+		}
+
+		// 1. Subnet creation installs table 2000 default route even with zero Pods and zero EIPs.
+		require.NoError(t, c.reconcileRoutedVethSubnet(&subnetEvent{newObj: extSubnet}))
+
+		routes2000, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
+		require.NoError(t, err)
+		require.Len(t, routes2000, 1)
+		assert.Equal(t, "198.51.100.1", routes2000[0].Gw.String())
+		assert.Equal(t, netlink.RouteProtocol(routedVethNetlinkProtocol), routes2000[0].Protocol)
+
+		// 2. Reconciling routed-veth with no local Pods/EIPs (or after EIP deletion) preserves Subnet table 2000.
+		routedVethMu.Lock()
+		managedRoutedVethEIPs["198.51.100.10"] = routedVethManagedEIP{wanTable: 2000, priority: 12000}
+		routedVethMu.Unlock()
+
+		c.reconcileNatGwRoutedVeth()
+		routes2000, err = netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
+		require.NoError(t, err)
+		require.Len(t, routes2000, 1)
+
+		// 3. Deleting the Subnet removes table 2000 default route while keeping manual table 20173 untouched.
+		require.NoError(t, subnetIndexer.Delete(extSubnet))
+		require.NoError(t, c.reconcileRoutedVethSubnet(&subnetEvent{oldObj: extSubnet}))
+
+		routes2000, err = netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
+		require.NoError(t, err)
+		assert.Empty(t, routes2000)
+
+		routes20173, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 20173}, netlink.RT_FILTER_TABLE)
+		require.NoError(t, err)
+		assert.Len(t, routes20173, 1)
 		return nil
 	})
 	require.NoError(t, err)

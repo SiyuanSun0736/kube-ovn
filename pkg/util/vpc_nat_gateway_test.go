@@ -716,3 +716,56 @@ func TestGenMacvlanIfaceName(t *testing.T) {
 		}
 	})
 }
+
+func TestGenNatGwPodAnnotationsExternalSubnet(t *testing.T) {
+	gw := v1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gw-routed-ext",
+		},
+		Spec: v1.VpcNatGatewaySpec{
+			Subnet:          "vpc-lan",
+			LanIP:           "10.0.0.10",
+			ExternalSubnets: []string{"ext-vlan2000"},
+			Annotations: map[string]string{
+				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
+				VpcNatGatewayTransportNetworkAnnotation:       "kube-system/natgw-ptp-noipam",
+			},
+		},
+	}
+
+	result, err := GenNatGwPodAnnotations(gw.Spec.Annotations, &gw, "kube-system", "ext-vlan2000", OvnProvider, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := result[VpcNatGatewayExternalSubnetAnnotation]; got != "ext-vlan2000" {
+		t.Fatalf("expected %s=ext-vlan2000, got %q", VpcNatGatewayExternalSubnetAnnotation, got)
+	}
+}
+
+func TestParseRoutedVethWanTableFromDevice(t *testing.T) {
+	cases := []struct {
+		device    string
+		wantTable int
+		wantOK    bool
+	}{
+		{device: "bond0.2000", wantTable: 2000, wantOK: true},
+		{device: "br.bond0.2001", wantTable: 2001, wantOK: true},
+		{device: " bond0.2009 ", wantTable: 2009, wantOK: true},
+		{device: "bond0", wantTable: 0, wantOK: false},
+		{device: "bond0.", wantTable: 0, wantOK: false},
+		{device: ".2000", wantTable: 0, wantOK: false},
+		{device: "bond0.0", wantTable: 0, wantOK: false},
+		{device: "bond0.253", wantTable: 0, wantOK: false},
+		{device: "bond0.254", wantTable: 0, wantOK: false},
+		{device: "bond0.255", wantTable: 0, wantOK: false},
+		{device: "bond0.4095", wantTable: 0, wantOK: false},
+		{device: "bond0.abc", wantTable: 0, wantOK: false},
+	}
+	for _, tc := range cases {
+		gotTable, gotOK := ParseRoutedVethWanTableFromDevice(tc.device)
+		if gotTable != tc.wantTable || gotOK != tc.wantOK {
+			t.Fatalf("ParseRoutedVethWanTableFromDevice(%q) = (%d, %v), want (%d, %v)",
+				tc.device, gotTable, gotOK, tc.wantTable, tc.wantOK)
+		}
+	}
+}

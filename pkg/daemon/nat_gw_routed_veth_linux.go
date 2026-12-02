@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -49,12 +51,221 @@ type routedVethWanConfig struct {
 }
 
 var (
+	routedVethReconcileMu  sync.Mutex
 	routedVethMu           sync.Mutex
 	managedRoutedVethEIPs  = make(map[string]routedVethManagedEIP)
 	routedVethBootstrapped bool
 )
 
+func newRoutedVethEIPRule(eipDst *net.IPNet, wanTable, priority int) *netlink.Rule {
+	rule := netlink.NewRule()
+	rule.Family = netlink.FAMILY_V4
+	rule.Src = eipDst
+	rule.Table = wanTable
+	rule.Priority = priority
+	rule.Protocol = routedVethNetlinkProtocol
+	return rule
+}
+
+func isNetlinkNotExist(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH)
+}
+
+// resolveSubnetRoutedVethWanConfig derives pure outbound WAN routing table parameters
+// from a Subnet's WAN/macvlan annotations and IPv4 gateway.
+func resolveSubnetRoutedVethWanConfig(subnet *kubeovnv1.Subnet) (*routedVethWanConfig, bool, error) {
+	if subnet == nil {
+		return nil, false, nil
+	}
+
+	device := strings.TrimSpace(subnet.Annotations[util.VpcNatGatewayWanDeviceAnnotation])
+	if device == "" {
+		device = strings.TrimSpace(subnet.Annotations[util.NadMacvlanMasterAnnotation])
+	}
+	if device == "" {
+		return nil, false, nil
+	}
+
+	var table int
+	if tableStr := strings.TrimSpace(subnet.Annotations[util.VpcNatGatewayWanTableAnnotation]); tableStr != "" {
+		parsed, err := strconv.Atoi(tableStr)
+		if err != nil || !util.IsValidRoutedVethWanTable(parsed) {
+			return nil, true, fmt.Errorf("subnet %s has invalid %s=%q", subnet.Name, util.VpcNatGatewayWanTableAnnotation, tableStr)
+		}
+		table = parsed
+	} else {
+		parsed, ok := util.ParseRoutedVethWanTableFromDevice(device)
+		if !ok {
+			// Plain macvlan master without VLAN suffix (e.g. "bond1") and without explicit table
+			// does not map to a VLAN-based outbound routing table.
+			return nil, false, nil
+		}
+		table = parsed
+	}
+
+	explicitGw := strings.TrimSpace(subnet.Annotations[util.VpcNatGatewayWanGatewayAnnotation])
+	gwStr := explicitGw
+	if gwStr == "" {
+		gwStr, _ = util.SplitStringIP(subnet.Spec.Gateway)
+	}
+	gwIP := net.ParseIP(gwStr).To4()
+	if gwIP == nil {
+		if explicitGw != "" {
+			return nil, true, fmt.Errorf("subnet %s has invalid IPv4 %s=%q", subnet.Name, util.VpcNatGatewayWanGatewayAnnotation, explicitGw)
+		}
+		return nil, false, nil
+	}
+
+	return &routedVethWanConfig{
+		device:   device,
+		gateway:  gwIP,
+		table:    table,
+		priority: routedVethRulePriority(table),
+	}, true, nil
+}
+
+func (c *Controller) collectSubnetRoutedVethTables() map[int]*routedVethWanConfig {
+	configs := make(map[int]*routedVethWanConfig)
+	if c.subnetsLister == nil {
+		return configs
+	}
+	subnets, err := c.subnetsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("routed-veth: failed to list subnets on node %s: %v", c.config.NodeName, err)
+		return configs
+	}
+	for _, subnet := range subnets {
+		cfg, managed, err := resolveSubnetRoutedVethWanConfig(subnet)
+		if err != nil {
+			klog.Errorf("routed-veth: invalid WAN config for subnet %s on node %s: %v", subnet.Name, c.config.NodeName, err)
+			continue
+		}
+		if !managed || cfg == nil {
+			continue
+		}
+		configs[cfg.table] = cfg
+	}
+	return configs
+}
+
+func (c *Controller) ensureRoutedVethSubnetDefaultRoute(wanCfg *routedVethWanConfig) error {
+	wanLink, err := netlink.LinkByName(wanCfg.device)
+	if err != nil {
+		if _, notFound := err.(netlink.LinkNotFoundError); notFound {
+			klog.V(3).Infof("routed-veth: WAN device %s not present on node %s, skipping outbound route table %d", wanCfg.device, c.config.NodeName, wanCfg.table)
+			return nil
+		}
+		return fmt.Errorf("lookup WAN device %s on node %s: %w", wanCfg.device, c.config.NodeName, err)
+	}
+	return ensureRoutedVethDefaultRoute(wanLink.Attrs().Index, wanCfg)
+}
+
+func (c *Controller) isRoutedVethTableInUse(table int, excludeSubnet string) (bool, error) {
+	if c.subnetsLister != nil {
+		subnets, err := c.subnetsLister.List(labels.Everything())
+		if err != nil {
+			return true, fmt.Errorf("list subnets while checking table %d usage: %w", table, err)
+		}
+		for _, subnet := range subnets {
+			if subnet.Name == excludeSubnet {
+				continue
+			}
+			cfg, managed, err := resolveSubnetRoutedVethWanConfig(subnet)
+			if err != nil {
+				continue
+			}
+			if managed && cfg != nil && cfg.table == table {
+				return true, nil
+			}
+		}
+	}
+
+	if c.podsLister != nil {
+		pods, err := c.podsLister.List(labels.SelectorFromSet(labels.Set{
+			util.VpcNatGatewayLabel: "true",
+		}))
+		if err != nil {
+			return true, fmt.Errorf("list NAT GW pods while checking table %d usage: %w", table, err)
+		}
+		for _, pod := range pods {
+			if pod.Spec.NodeName != c.config.NodeName || pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
+				continue
+			}
+			if !util.IsNatGwRoutedVethMode(pod.Annotations) {
+				continue
+			}
+			cfg, err := c.resolveRoutedVethWanConfig(pod, nil)
+			if err == nil && cfg != nil && cfg.table == table {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (c *Controller) reconcileRoutedVethSubnet(event *subnetEvent) error {
+	if event == nil {
+		return nil
+	}
+
+	routedVethReconcileMu.Lock()
+	defer routedVethReconcileMu.Unlock()
+
+	var oldSubnet, newSubnet *kubeovnv1.Subnet
+	if event.oldObj != nil {
+		oldSubnet, _ = event.oldObj.(*kubeovnv1.Subnet)
+	}
+	if event.newObj != nil {
+		newSubnet, _ = event.newObj.(*kubeovnv1.Subnet)
+	}
+
+	oldCfg, oldManaged, _ := resolveSubnetRoutedVethWanConfig(oldSubnet)
+	newCfg, newManaged, newErr := resolveSubnetRoutedVethWanConfig(newSubnet)
+
+	if oldManaged && oldCfg != nil && (!newManaged || newCfg == nil || oldCfg.table != newCfg.table) {
+		inUse, err := c.isRoutedVethTableInUse(oldCfg.table, oldSubnet.Name)
+		if err != nil {
+			klog.Errorf("routed-veth: failed to check whether table %d is still in use after subnet %s update: %v", oldCfg.table, oldSubnet.Name, err)
+			return err
+		}
+		if !inUse {
+			cleanupUnusedWanTable(oldCfg.table)
+		}
+	}
+
+	if newErr != nil {
+		klog.Errorf("routed-veth: failed to resolve WAN config for subnet %s on node %s: %v", newSubnet.Name, c.config.NodeName, newErr)
+		return newErr
+	}
+	if !newManaged || newCfg == nil {
+		return nil
+	}
+
+	if err := c.ensureRoutedVethSubnetDefaultRoute(newCfg); err != nil {
+		klog.Errorf("routed-veth: failed to ensure outbound default route for subnet %s (device=%s, gw=%s, table=%d): %v",
+			newSubnet.Name, newCfg.device, newCfg.gateway.String(), newCfg.table, err)
+		return err
+	}
+	return nil
+}
+
 func (c *Controller) reconcileNatGwRoutedVeth() {
+	routedVethReconcileMu.Lock()
+	defer routedVethReconcileMu.Unlock()
+
+	activeTables := make(map[int]bool)
+
+	// Step 1: Ensure pure outbound default routes for all managed Subnets regardless of
+	// whether any NAT gateway pod or EIP exists on this node.
+	subnetConfigs := c.collectSubnetRoutedVethTables()
+	for table, cfg := range subnetConfigs {
+		activeTables[table] = true
+		if err := c.ensureRoutedVethSubnetDefaultRoute(cfg); err != nil {
+			klog.Errorf("routed-veth: failed to reconcile subnet outbound route (device=%s, gw=%s, table=%d) on node %s: %v",
+				cfg.device, cfg.gateway.String(), cfg.table, c.config.NodeName, err)
+		}
+	}
+
 	pods, err := c.podsLister.List(labels.SelectorFromSet(labels.Set{
 		util.VpcNatGatewayLabel: "true",
 	}))
@@ -69,16 +280,20 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 		return
 	}
 
-	eipsByGw := make(map[string][]string)
+	eipsByGw := make(map[string][]*kubeovnv1.IptablesEIP)
 	for _, eip := range eips {
 		if eip.Spec.NatGwDp == "" || eip.Spec.V4ip == "" || !eip.Status.Ready {
 			continue
 		}
-		eipsByGw[eip.Spec.NatGwDp] = append(eipsByGw[eip.Spec.NatGwDp], eip.Spec.V4ip)
+		eipsByGw[eip.Spec.NatGwDp] = append(eipsByGw[eip.Spec.NatGwDp], eip)
+	}
+	for gwName := range eipsByGw {
+		slices.SortFunc(eipsByGw[gwName], func(a, b *kubeovnv1.IptablesEIP) int {
+			return strings.Compare(a.Name, b.Name)
+		})
 	}
 
 	desiredEIPs := make(map[string]routedVethManagedEIP)
-	activeTables := make(map[int]bool)
 	hadTransientError := false
 
 	for _, pod := range pods {
@@ -95,23 +310,24 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 			continue
 		}
 
-		wanCfg, err := c.resolveRoutedVethWanConfig(pod)
+		gwEIPs := eipsByGw[natGwName]
+		wanCfg, err := c.resolveRoutedVethWanConfig(pod, gwEIPs)
 		if err != nil {
 			klog.Errorf("routed-veth: invalid WAN config for pod %s/%s (gw=%s): %v", pod.Namespace, pod.Name, natGwName, err)
 			hadTransientError = true
 			continue
 		}
 
-		gwEIPs := eipsByGw[natGwName]
 		if err := c.reconcileRoutedVethPod(pod, wanCfg, gwEIPs); err != nil {
-			klog.Errorf("routed-veth: failed to reconcile pod %s/%s (gw=%s): %v", pod.Namespace, pod.Name, natGwName, err)
+			klog.Errorf("routed-veth: failed to reconcile pod %s/%s (gw=%s, table=%d, device=%s): %v",
+				pod.Namespace, pod.Name, natGwName, wanCfg.table, wanCfg.device, err)
 			hadTransientError = true
 			continue
 		}
 
 		activeTables[wanCfg.table] = true
 		for _, eip := range gwEIPs {
-			desiredEIPs[eip] = routedVethManagedEIP{
+			desiredEIPs[eip.Spec.V4ip] = routedVethManagedEIP{
 				wanTable: wanCfg.table,
 				priority: wanCfg.priority,
 			}
@@ -127,33 +343,97 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 	cleanupStaleRoutedVethEIPs(desiredEIPs, activeTables)
 }
 
-func (c *Controller) resolveRoutedVethWanConfig(pod *corev1.Pod) (*routedVethWanConfig, error) {
-	node, err := c.nodesLister.Get(c.config.NodeName)
-	if err != nil {
-		return nil, fmt.Errorf("get node %s: %w", c.config.NodeName, err)
+func (c *Controller) resolveRoutedVethWanConfig(pod *corev1.Pod, gwEIPs []*kubeovnv1.IptablesEIP) (*routedVethWanConfig, error) {
+	var nodeAnnots map[string]string
+	if c.nodesLister != nil {
+		node, err := c.nodesLister.Get(c.config.NodeName)
+		if err != nil {
+			return nil, fmt.Errorf("get node %s: %w", c.config.NodeName, err)
+		}
+		nodeAnnots = node.Annotations
 	}
 
 	lookup := func(key string) string {
 		if v := strings.TrimSpace(pod.Annotations[key]); v != "" {
 			return v
 		}
-		return strings.TrimSpace(node.Annotations[key])
+		return strings.TrimSpace(nodeAnnots[key])
+	}
+
+	var extSubnet *kubeovnv1.Subnet
+	var subnetCfg *routedVethWanConfig
+	extSubnetName := strings.TrimSpace(pod.Annotations[util.VpcNatGatewayExternalSubnetAnnotation])
+	if extSubnetName == "" {
+		for _, eip := range gwEIPs {
+			if name := strings.TrimSpace(eip.Spec.ExternalSubnet); name != "" {
+				extSubnetName = name
+				break
+			}
+		}
+	}
+	if extSubnetName != "" && c.subnetsLister != nil {
+		var err error
+		extSubnet, err = c.subnetsLister.Get(extSubnetName)
+		if err != nil {
+			klog.V(3).Infof("routed-veth: failed to look up external subnet %s for pod %s/%s: %v", extSubnetName, pod.Namespace, pod.Name, err)
+		} else {
+			subnetCfg, _, err = resolveSubnetRoutedVethWanConfig(extSubnet)
+			if err != nil {
+				klog.V(3).Infof("routed-veth: external subnet %s partial/invalid WAN config for pod %s/%s: %v", extSubnetName, pod.Namespace, pod.Name, err)
+			}
+		}
 	}
 
 	device := lookup(util.VpcNatGatewayWanDeviceAnnotation)
+	if device == "" && extSubnet != nil {
+		device = strings.TrimSpace(extSubnet.Annotations[util.VpcNatGatewayWanDeviceAnnotation])
+		if device == "" {
+			device = strings.TrimSpace(extSubnet.Annotations[util.NadMacvlanMasterAnnotation])
+		}
+	}
+	if device == "" && subnetCfg != nil {
+		device = subnetCfg.device
+	}
 	if device == "" {
-		return nil, fmt.Errorf("missing %s on pod or node", util.VpcNatGatewayWanDeviceAnnotation)
+		return nil, fmt.Errorf("missing %s on pod, node, or external subnet %q", util.VpcNatGatewayWanDeviceAnnotation, extSubnetName)
 	}
+
 	gwStr := lookup(util.VpcNatGatewayWanGatewayAnnotation)
-	gwIP := net.ParseIP(gwStr).To4()
+	if gwStr == "" && extSubnet != nil {
+		gwStr = strings.TrimSpace(extSubnet.Annotations[util.VpcNatGatewayWanGatewayAnnotation])
+		if gwStr == "" {
+			gwStr, _ = util.SplitStringIP(extSubnet.Spec.Gateway)
+		}
+	}
+	var gwIP net.IP
+	if gwStr != "" {
+		gwIP = net.ParseIP(gwStr).To4()
+	} else if subnetCfg != nil {
+		gwIP = subnetCfg.gateway
+	}
 	if gwIP == nil {
-		return nil, fmt.Errorf("invalid IPv4 %s=%q", util.VpcNatGatewayWanGatewayAnnotation, gwStr)
+		return nil, fmt.Errorf("invalid IPv4 %s=%q (external subnet %q)", util.VpcNatGatewayWanGatewayAnnotation, gwStr, extSubnetName)
 	}
+
+	var table int
 	tableStr := lookup(util.VpcNatGatewayWanTableAnnotation)
-	table, err := strconv.Atoi(tableStr)
-	if err != nil || table <= 0 {
-		return nil, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanTableAnnotation, tableStr)
+	if tableStr == "" && extSubnet != nil {
+		tableStr = strings.TrimSpace(extSubnet.Annotations[util.VpcNatGatewayWanTableAnnotation])
 	}
+	if tableStr != "" {
+		parsed, err := strconv.Atoi(tableStr)
+		if err != nil || !util.IsValidRoutedVethWanTable(parsed) {
+			return nil, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanTableAnnotation, tableStr)
+		}
+		table = parsed
+	} else if parsed, ok := util.ParseRoutedVethWanTableFromDevice(device); ok {
+		table = parsed
+	} else if subnetCfg != nil {
+		table = subnetCfg.table
+	} else {
+		return nil, fmt.Errorf("missing %s and device %q has no VLAN suffix", util.VpcNatGatewayWanTableAnnotation, device)
+	}
+
 	return &routedVethWanConfig{
 		device:   device,
 		gateway:  gwIP,
@@ -268,7 +548,7 @@ func ensureRoutedVethPointToPoint(podNetns string, hostVeth *netlink.Veth, hostI
 	})
 }
 
-func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethWanConfig, eips []string) error {
+func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethWanConfig, eips []*kubeovnv1.IptablesEIP) error {
 	eth0Provider := inferPodEth0Provider(pod)
 	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, eth0Provider)
 	podNetns, err := ovs.GetInterfacePodNs(portName)
@@ -317,7 +597,8 @@ func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethW
 		return err
 	}
 
-	for _, eipStr := range eips {
+	for _, eipObj := range eips {
+		eipStr := eipObj.Spec.V4ip
 		eip := net.ParseIP(eipStr).To4()
 		if eip == nil {
 			klog.Errorf("routed-veth: invalid IPv4 EIP %q for pod %s/%s", eipStr, pod.Namespace, pod.Name)
@@ -327,11 +608,16 @@ func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethW
 			return err
 		}
 		routedVethMu.Lock()
+		prev, existed := managedRoutedVethEIPs[eipStr]
 		managedRoutedVethEIPs[eipStr] = routedVethManagedEIP{
 			wanTable: wanCfg.table,
 			priority: wanCfg.priority,
 		}
 		routedVethMu.Unlock()
+
+		if existed && (prev.wanTable != wanCfg.table || prev.priority != wanCfg.priority) {
+			cleanupEIPRuleAndTableRoute(eip, prev.wanTable, prev.priority)
+		}
 	}
 
 	// Write ifalias last: speaker treats its presence as the readiness signal that
@@ -375,19 +661,7 @@ func writeSysctl(path, value string) error {
 	return os.WriteFile(path, []byte(value), 0o600)
 }
 
-func ensureRoutedVethTableRoutes(hostIfindex int, net1IP net.IP, wanIfindex int, wanCfg *routedVethWanConfig) error {
-	net1Dst := &net.IPNet{IP: net1IP, Mask: net.CIDRMask(32, 32)}
-	linkRoute := &netlink.Route{
-		LinkIndex: hostIfindex,
-		Dst:       net1Dst,
-		Scope:     netlink.SCOPE_LINK,
-		Table:     wanCfg.table,
-		Protocol:  netlink.RouteProtocol(routedVethNetlinkProtocol),
-	}
-	if err := netlink.RouteReplace(linkRoute); err != nil {
-		return fmt.Errorf("replace link route %s in table %d: %w", net1Dst.String(), wanCfg.table, err)
-	}
-
+func ensureRoutedVethDefaultRoute(wanIfindex int, wanCfg *routedVethWanConfig) error {
 	defaultDst := &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 	defaultRoute := &netlink.Route{
 		LinkIndex: wanIfindex,
@@ -403,18 +677,19 @@ func ensureRoutedVethTableRoutes(hostIfindex int, net1IP net.IP, wanIfindex int,
 	return nil
 }
 
-func newRoutedVethEIPRule(eipDst *net.IPNet, wanTable, priority int) *netlink.Rule {
-	rule := netlink.NewRule()
-	rule.Family = netlink.FAMILY_V4
-	rule.Src = eipDst
-	rule.Table = wanTable
-	rule.Priority = priority
-	rule.Protocol = routedVethNetlinkProtocol
-	return rule
-}
-
-func isNetlinkNotExist(err error) bool {
-	return os.IsNotExist(err) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH)
+func ensureRoutedVethTableRoutes(hostIfindex int, net1IP net.IP, wanIfindex int, wanCfg *routedVethWanConfig) error {
+	net1Dst := &net.IPNet{IP: net1IP, Mask: net.CIDRMask(32, 32)}
+	linkRoute := &netlink.Route{
+		LinkIndex: hostIfindex,
+		Dst:       net1Dst,
+		Scope:     netlink.SCOPE_LINK,
+		Table:     wanCfg.table,
+		Protocol:  netlink.RouteProtocol(routedVethNetlinkProtocol),
+	}
+	if err := netlink.RouteReplace(linkRoute); err != nil {
+		return fmt.Errorf("replace link route %s in table %d: %w", net1Dst.String(), wanCfg.table, err)
+	}
+	return ensureRoutedVethDefaultRoute(wanIfindex, wanCfg)
 }
 
 func ensureRoutedVethEIPRouting(eip, net1IP net.IP, hostIfindex int, wanCfg *routedVethWanConfig) error {
@@ -447,6 +722,24 @@ func ensureRoutedVethEIPRouting(eip, net1IP net.IP, hostIfindex int, wanCfg *rou
 		return fmt.Errorf("add policy rule from %s lookup %d pref %d proto %d: %w", eipDst.String(), wanCfg.table, wanCfg.priority, routedVethNetlinkProtocol, err)
 	}
 	return nil
+}
+
+func cleanupEIPRuleAndTableRoute(eip net.IP, wanTable, priority int) {
+	eipDst := &net.IPNet{IP: eip, Mask: net.CIDRMask(32, 32)}
+	rule := newRoutedVethEIPRule(eipDst, wanTable, priority)
+	if err := netlink.RuleDel(rule); err != nil && !isNetlinkNotExist(err) {
+		klog.Errorf("routed-veth: failed to delete rule from %s lookup %d pref %d proto %d: %v", eipDst.String(), wanTable, priority, routedVethNetlinkProtocol, err)
+	}
+	if wanTable > 0 {
+		route := &netlink.Route{
+			Dst:      eipDst,
+			Table:    wanTable,
+			Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
+		}
+		if err := netlink.RouteDel(route); err != nil && !isNetlinkNotExist(err) {
+			klog.Errorf("routed-veth: failed to delete EIP route %s in table %d proto %d: %v", eipDst.String(), wanTable, routedVethNetlinkProtocol, err)
+		}
+	}
 }
 
 func cleanupStaleRoutedVethEIPs(desiredEIPs map[string]routedVethManagedEIP, activeTables map[int]bool) {
