@@ -545,13 +545,15 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	}
 	isEstablished := gw.Status.HairpinSNAT != ""
 	if !isEstablished && c.podsLister != nil {
-		if pods, podErr := c.getNatGwPods(key, c.natGwNamespace(gw), false); podErr == nil {
+		if pods, podErr := c.getNatGwPods(key, c.natGwNamespace(gw), false); podErr == nil && len(pods) > 0 {
+			allInited := true
 			for _, pod := range pods {
-				if pod.Annotations[util.VpcNatGatewayInitAnnotation] != "" {
-					isEstablished = true
+				if pod.Annotations[util.VpcNatGatewayInitAnnotation] == "" {
+					allInited = false
 					break
 				}
 			}
+			isEstablished = allInited
 		}
 	}
 	if gw.Status.DataplaneMode == "" && mode == util.NatDataplaneModeStatelessNft && isEstablished {
