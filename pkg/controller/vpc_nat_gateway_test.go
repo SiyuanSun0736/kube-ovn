@@ -1208,7 +1208,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 
 	ctrl := &Controller{
 		config: &Configuration{
-			NatGwTransportNetwork: "kube-system/default-ptp",
+			EnableNatGwNet: true,
 		},
 		subnetsLister:          subnetInformer.Lister(),
 		vlansLister:            vlanInformer.Lister(),
@@ -1286,7 +1286,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.True(t, hasTable)
 	require.Empty(t, valTable)
 
-	// 4. When NatGwTransportNetwork is unset, subnet-derived WAN defaults only apply
+	// 4. When EnableNatGwNet is unset, subnet-derived WAN defaults only apply
 	// to gateways that explicitly enable ptp.
 	mixedCtrl := &Controller{
 		config:                 &Configuration{},
