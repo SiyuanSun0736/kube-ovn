@@ -488,14 +488,20 @@ func cleanupStaleRoutedVethEIPs(desiredEIPs map[string]routedVethManagedEIP, act
 }
 
 func cleanupUnusedWanTable(wanTable int) {
-	defaultDst := &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
-	route := &netlink.Route{
-		Dst:      defaultDst,
+	filter := &netlink.Route{
 		Table:    wanTable,
 		Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
 	}
-	if err := netlink.RouteDel(route); err != nil && !isNetlinkNotExist(err) {
-		klog.V(4).Infof("routed-veth: cleanup default route in table %d proto %d: %v", wanTable, routedVethNetlinkProtocol, err)
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_PROTOCOL)
+	if err != nil {
+		klog.V(4).Infof("routed-veth: list routes in unused table %d proto %d: %v", wanTable, routedVethNetlinkProtocol, err)
+		return
+	}
+	for i := range routes {
+		rt := routes[i]
+		if err := netlink.RouteDel(&rt); err != nil && !isNetlinkNotExist(err) {
+			klog.V(4).Infof("routed-veth: cleanup route %v in table %d proto %d: %v", rt.Dst, wanTable, routedVethNetlinkProtocol, err)
+		}
 	}
 }
 

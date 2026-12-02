@@ -302,10 +302,7 @@ func TestRoutedVethBootstrapAndCleanupNetns(t *testing.T) {
 		routes2001, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2001}, netlink.RT_FILTER_TABLE)
 		require.NoError(t, err)
 		for _, rt := range routes2001 {
-			assert.False(t, rt.Dst == nil || rt.Dst.String() == "0.0.0.0/0", "stale default route in table 2001 should be removed")
-			if rt.Dst != nil {
-				assert.NotEqual(t, "192.0.2.80/32", rt.Dst.String())
-			}
+			assert.NotEqual(t, netlink.RouteProtocol(routedVethNetlinkProtocol), rt.Protocol, "stale routed-veth route %v in table 2001 should be removed", rt.Dst)
 		}
 
 		// Active routed-veth table 2002 default route must still exist with routedVethNetlinkProtocol.
