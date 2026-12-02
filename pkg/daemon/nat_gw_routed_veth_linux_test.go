@@ -138,13 +138,17 @@ func TestResolveMacvlanSubnetRoutedVethConfig(t *testing.T) {
 }
 
 func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
-	hasRule := func(rules []netlink.Rule, src string, table, priority, suppress int, proto uint8) bool {
+	hasRule := func(rules []netlink.Rule, src, dst string, table, priority, suppress int, proto uint8) bool {
 		for _, r := range rules {
 			rSrc := ""
 			if r.Src != nil {
 				rSrc = r.Src.String()
 			}
-			if rSrc == src && r.Table == table && r.Priority == priority && r.SuppressPrefixlen == suppress && r.Protocol == proto {
+			rDst := ""
+			if r.Dst != nil {
+				rDst = r.Dst.String()
+			}
+			if rSrc == src && rDst == dst && r.Table == table && r.Priority == priority && r.SuppressPrefixlen == suppress && r.Protocol == proto {
 				return true
 			}
 		}
@@ -199,9 +203,9 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 
 		rules, err := netlink.RuleList(netlink.FAMILY_V4)
 		require.NoError(t, err)
-		assert.True(t, hasRule(rules, "198.51.100.0/24", unix.RT_TABLE_MAIN, 11999, 0, routedVethNetlinkProtocol))
-		assert.True(t, hasRule(rules, "198.51.100.0/24", 2000, 12000, -1, routedVethNetlinkProtocol))
-		assert.True(t, hasRule(rules, "117.149.249.75/32", 20173, 20173, -1, unix.RTPROT_UNSPEC))
+		assert.True(t, hasRule(rules, "198.51.100.0/24", "198.51.100.0/24", unix.RT_TABLE_MAIN, 11999, 31, routedVethNetlinkProtocol))
+		assert.True(t, hasRule(rules, "198.51.100.0/24", "", 2000, 12000, -1, routedVethNetlinkProtocol))
+		assert.True(t, hasRule(rules, "117.149.249.75/32", "", 20173, 20173, -1, unix.RTPROT_UNSPEC))
 
 		routes2000, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
 		require.NoError(t, err)
@@ -215,9 +219,9 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 
 		rulesAfter, err := netlink.RuleList(netlink.FAMILY_V4)
 		require.NoError(t, err)
-		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", unix.RT_TABLE_MAIN, 11999, 0, routedVethNetlinkProtocol))
-		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", 2000, 12000, -1, routedVethNetlinkProtocol))
-		assert.True(t, hasRule(rulesAfter, "117.149.249.75/32", 20173, 20173, -1, unix.RTPROT_UNSPEC))
+		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", "198.51.100.0/24", unix.RT_TABLE_MAIN, 11999, 31, routedVethNetlinkProtocol))
+		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", "", 2000, 12000, -1, routedVethNetlinkProtocol))
+		assert.True(t, hasRule(rulesAfter, "117.149.249.75/32", "", 20173, 20173, -1, unix.RTPROT_UNSPEC))
 
 		routes2000After, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
 		require.NoError(t, err)

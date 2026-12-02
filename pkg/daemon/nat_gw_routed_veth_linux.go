@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -47,6 +48,7 @@ type routedVethSubnetConfig struct {
 
 type routedVethRuleKey struct {
 	src               string
+	dst               string
 	table             int
 	priority          int
 	suppressPrefixlen int
@@ -78,6 +80,9 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 		klog.Errorf("routed-veth: failed to list subnets on node %s: %v", c.config.NodeName, err)
 		return
 	}
+	sort.Slice(subnets, func(i, j int) bool {
+		return subnets[i].Name < subnets[j].Name
+	})
 
 	desiredRules := make(map[routedVethRuleKey]*netlink.Rule)
 	desiredRoutes := make(map[routedVethDefaultRouteKey]*netlink.Route)
@@ -236,7 +241,7 @@ func resolveMacvlanSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVeth
 
 	cidr, err := extractIPv4CIDR(subnet.Spec.CIDRBlock)
 	if err != nil {
-		return nil, true, fmt.Errorf("invalid CIDRBlock %q: %w", subnet.Spec.CIDRBlock, err)
+		return nil, false, nil
 	}
 	gwIP := extractIPv4Gateway(subnet.Spec.Gateway)
 	if gwIP == nil {
@@ -253,7 +258,7 @@ func resolveMacvlanSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVeth
 	} else {
 		parsed, ok := util.ParseRoutedVethWanTableFromDevice(device)
 		if !ok {
-			return nil, true, fmt.Errorf("cannot derive routing table from device %q", device)
+			return nil, false, nil
 		}
 		table = parsed
 	}
@@ -280,7 +285,7 @@ func extractIPv4CIDR(cidrBlock string) (*net.IPNet, error) {
 			return ipNet, nil
 		}
 	}
-	return nil, fmt.Errorf("no IPv4 CIDR found")
+	return nil, errors.New("no IPv4 CIDR found")
 }
 
 func extractIPv4Gateway(gateway string) net.IP {
@@ -549,8 +554,9 @@ func newRoutedVethSuppressMainRule(cidr *net.IPNet, priority int) *netlink.Rule 
 	rule := netlink.NewRule()
 	rule.Family = netlink.FAMILY_V4
 	rule.Src = cidr
+	rule.Dst = cidr
 	rule.Table = unix.RT_TABLE_MAIN
-	rule.SuppressPrefixlen = 0
+	rule.SuppressPrefixlen = 31
 	rule.Priority = priority
 	rule.Protocol = routedVethNetlinkProtocol
 	return rule
@@ -571,8 +577,13 @@ func ruleKeyFromNetlink(r *netlink.Rule) routedVethRuleKey {
 	if r.Src != nil {
 		src = r.Src.String()
 	}
+	dst := ""
+	if r.Dst != nil {
+		dst = r.Dst.String()
+	}
 	return routedVethRuleKey{
 		src:               src,
+		dst:               dst,
 		table:             r.Table,
 		priority:          r.Priority,
 		suppressPrefixlen: r.SuppressPrefixlen,
@@ -621,14 +632,18 @@ func cleanupStaleRoutedVethSubnetState(desiredRules map[routedVethRuleKey]*netli
 	}
 
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{
+		Table:    unix.RT_TABLE_UNSPEC,
 		Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
-	}, netlink.RT_FILTER_PROTOCOL)
+	}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_PROTOCOL)
 	if err != nil {
 		klog.Errorf("routed-veth: failed to list proto %d routes for cleanup: %v", routedVethNetlinkProtocol, err)
 		return
 	}
 	for i := range routes {
 		rt := routes[i]
+		if rt.Table == unix.RT_TABLE_MAIN {
+			continue
+		}
 		if rt.Dst != nil && rt.Dst.String() != "0.0.0.0/0" {
 			continue
 		}
