@@ -441,10 +441,37 @@ func shouldEnqueueIptablesEip(eip *kubeovnv1.IptablesEIP) bool {
 	return eip.Spec.ExternalSubnet != "" && eip.Status.Ready
 }
 
+// isRoutedVethIptablesEip reports whether the EIP's NAT gateway runs in routed-veth mode,
+// whose host EIP routes and policy rules are managed directly on the host veth rather than macvlan.
+func (c *Controller) isRoutedVethIptablesEip(eip *kubeovnv1.IptablesEIP) bool {
+	if eip == nil || eip.Spec.NatGwDp == "" || c.podsLister == nil {
+		return false
+	}
+
+	pods, err := c.podsLister.List(labels.SelectorFromSet(labels.Set{
+		util.VpcNatGatewayLabel:     "true",
+		util.VpcNatGatewayNameLabel: eip.Spec.NatGwDp,
+	}))
+	if err != nil {
+		klog.Errorf("failed to list NAT GW pods for iptables-eip %s (gw=%s): %v", eip.Name, eip.Spec.NatGwDp, err)
+		return false
+	}
+
+	for _, pod := range pods {
+		if util.IsNatGwRoutedVethMode(pod.Annotations) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildEipRouteInfo builds eipRouteInfo from an EIP object.
 // Returns nil if the EIP cannot be processed (e.g., subnet not found or no master annotation).
 func (c *Controller) buildEipRouteInfo(eip *kubeovnv1.IptablesEIP) *eipRouteInfo {
 	if eip.Spec.V4ip == "" {
+		return nil
+	}
+	if c.isRoutedVethIptablesEip(eip) {
 		return nil
 	}
 
@@ -542,6 +569,10 @@ func (c *Controller) enqueueDeleteIptablesEip(obj any) {
 		eip = e
 	default:
 		klog.Warningf("unexpected type: %T", obj)
+		return
+	}
+
+	if c.isRoutedVethIptablesEip(eip) {
 		return
 	}
 
@@ -644,6 +675,12 @@ func (c *Controller) syncIptablesEipRoute(info eipRouteInfo) error {
 		return nil
 	}
 
+	// Skip routed-veth EIPs: their host routes are managed on host veth by reconcileNatGwRoutedVeth.
+	if c.isRoutedVethIptablesEip(eip) {
+		klog.V(3).Infof("iptables-eip %s belongs to routed-veth NAT GW %s, skipping macvlan route", info.eipName, eip.Spec.NatGwDp)
+		return nil
+	}
+
 	// Only add routes for ready EIPs. An EIP becomes ready after NAT Gateway
 	// pod successfully configures iptables rules. Before that, adding routes
 	// would cause traffic to be blackholed.
@@ -709,7 +746,7 @@ func (c *Controller) enqueueEipsForNatGw(natGwName string) {
 // When a NAT GW pod moves to/from this node or phase changes, enqueue all its EIPs for route processing.
 // The EIP handler will decide whether to add or delete routes based on current pod location.
 func (c *Controller) handleNatGwPodUpdate(oldPod, newPod *corev1.Pod) {
-	if !isVpcNatGwPod(newPod) {
+	if !isVpcNatGwPod(newPod) || util.IsNatGwRoutedVethMode(newPod.Annotations) {
 		return
 	}
 
@@ -763,7 +800,7 @@ func (c *Controller) handleNatGwPodUpdate(oldPod, newPod *corev1.Pod) {
 // promptly instead of waiting for the periodic resync (the route worker deletes the routes
 // because the NAT GW pod is no longer local).
 func (c *Controller) handleNatGwPodDelete(pod *corev1.Pod) {
-	if !isVpcNatGwPod(pod) {
+	if !isVpcNatGwPod(pod) || util.IsNatGwRoutedVethMode(pod.Annotations) {
 		return
 	}
 
