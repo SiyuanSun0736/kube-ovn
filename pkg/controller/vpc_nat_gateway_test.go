@@ -1215,19 +1215,18 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		providerNetworksLister: pnInformer.Lister(),
 	}
 
-	// 1. Bare CR inherits ptp defaults when NatGwTransportNetwork is configured and derives WAN config from external Subnet/Vlan/ProviderNetwork.
+	// 1. Bare CR defaults to macvlan (no ptp/transport/WAN annotations injected).
 	bareGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: "gw-bare"},
 	}
 	annBare := ctrl.buildNatGwSpecAnnotationsWithDefaults(bareGw)
-	require.Equal(t, util.NatGwExternalAttachmentModePtp, annBare[util.VpcNatGatewayExternalAttachmentModeAnnotation])
-	require.Equal(t, "kube-system/default-ptp", annBare[util.VpcNatGatewayTransportNetworkAnnotation])
-	require.Equal(t, "bond0.2000", annBare[util.VpcNatGatewayWanDeviceAnnotation])
-	require.Equal(t, "117.149.249.65", annBare[util.VpcNatGatewayWanGatewayAnnotation])
-	require.Equal(t, "2000", annBare[util.VpcNatGatewayWanTableAnnotation])
+	require.NotContains(t, annBare, util.VpcNatGatewayExternalAttachmentModeAnnotation)
+	require.NotContains(t, annBare, util.VpcNatGatewayWanDeviceAnnotation)
+	require.NotContains(t, annBare, util.VpcNatGatewayWanGatewayAnnotation)
+	require.NotContains(t, annBare, util.VpcNatGatewayWanTableAnnotation)
 	require.Equal(t, int32(1), util.GetNatGwReplicas(bareGw))
 
-	// 2. CR spec.annotations overrides controller/subnet-derived defaults.
+	// 2. CR spec.annotations overrides controller/subnet-derived defaults when opting into ptp.
 	overrideGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "gw-override",
@@ -1235,15 +1234,15 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		Spec: kubeovnv1.VpcNatGatewaySpec{
 			Replicas: 3,
 			Annotations: map[string]string{
-				util.VpcNatGatewayWanDeviceAnnotation:  "bond0.2002",
-				util.VpcNatGatewayWanGatewayAnnotation: "117.149.249.129",
-				util.VpcNatGatewayWanTableAnnotation:   "2002",
+				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModePtp,
+				util.VpcNatGatewayWanDeviceAnnotation:              "bond0.2002",
+				util.VpcNatGatewayWanGatewayAnnotation:             "117.149.249.129",
+				util.VpcNatGatewayWanTableAnnotation:               "2002",
 			},
 		},
 	}
 	annOverride := ctrl.buildNatGwSpecAnnotationsWithDefaults(overrideGw)
 	require.Equal(t, util.NatGwExternalAttachmentModePtp, annOverride[util.VpcNatGatewayExternalAttachmentModeAnnotation])
-	require.Equal(t, "kube-system/default-ptp", annOverride[util.VpcNatGatewayTransportNetworkAnnotation])
 	require.Equal(t, "bond0.2002", annOverride[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.129", annOverride[util.VpcNatGatewayWanGatewayAnnotation])
 	require.Equal(t, "2002", annOverride[util.VpcNatGatewayWanTableAnnotation])
@@ -1264,7 +1263,6 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	valMode, hasMode := annEmptyMode[util.VpcNatGatewayExternalAttachmentModeAnnotation]
 	require.True(t, hasMode)
 	require.Empty(t, valMode)
-	require.NotContains(t, annEmptyMode, util.VpcNatGatewayTransportNetworkAnnotation)
 	require.NotContains(t, annEmptyMode, util.VpcNatGatewayWanDeviceAnnotation)
 	require.NotContains(t, annEmptyMode, util.VpcNatGatewayWanGatewayAnnotation)
 	require.NotContains(t, annEmptyMode, util.VpcNatGatewayWanTableAnnotation)
@@ -1280,7 +1278,6 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	}
 	annEmptyWan := ctrl.buildNatGwSpecAnnotationsWithDefaults(emptyWanGw)
 	require.Equal(t, util.NatGwExternalAttachmentModePtp, annEmptyWan[util.VpcNatGatewayExternalAttachmentModeAnnotation])
-	require.Equal(t, "kube-system/default-ptp", annEmptyWan[util.VpcNatGatewayTransportNetworkAnnotation])
 	valDev, hasDev := annEmptyWan[util.VpcNatGatewayWanDeviceAnnotation]
 	require.True(t, hasDev)
 	require.Empty(t, valDev)
@@ -1302,7 +1299,6 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	}
 	annLegacy := mixedCtrl.buildNatGwSpecAnnotationsWithDefaults(legacyGw)
 	require.NotContains(t, annLegacy, util.VpcNatGatewayExternalAttachmentModeAnnotation)
-	require.NotContains(t, annLegacy, util.VpcNatGatewayTransportNetworkAnnotation)
 	require.NotContains(t, annLegacy, util.VpcNatGatewayWanDeviceAnnotation)
 	require.NotContains(t, annLegacy, util.VpcNatGatewayWanGatewayAnnotation)
 	require.NotContains(t, annLegacy, util.VpcNatGatewayWanTableAnnotation)
@@ -1320,7 +1316,6 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	}
 	annOptIn := mixedCtrl.buildNatGwSpecAnnotationsWithDefaults(optInGw)
 	require.Equal(t, util.NatGwExternalAttachmentModePtp, annOptIn[util.VpcNatGatewayExternalAttachmentModeAnnotation])
-	require.NotContains(t, annOptIn, util.VpcNatGatewayTransportNetworkAnnotation)
 	require.Equal(t, "bond0.2000", annOptIn[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.65", annOptIn[util.VpcNatGatewayWanGatewayAnnotation])
 	require.Equal(t, "2000", annOptIn[util.VpcNatGatewayWanTableAnnotation])

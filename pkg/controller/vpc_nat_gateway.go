@@ -1747,11 +1747,8 @@ func (c *Controller) applyNatGwDefaultConfig(gw *kubeovnv1.VpcNatGateway, annota
 	if annotations == nil {
 		return
 	}
-	if c.config != nil && strings.TrimSpace(c.config.NatGwTransportNetwork) != "" {
-		setAnnotationIfMissing(annotations, util.VpcNatGatewayExternalAttachmentModeAnnotation, util.NatGwExternalAttachmentModePtp)
-	}
-	// Restrict transport and WAN defaults to routed-veth gateways so legacy gateways
-	// in mixed clusters do not receive unrelated annotations that trigger Pod recreation.
+	// Default mode is macvlan when unspecified; only inject transport and WAN defaults
+	// for gateways that explicitly opt into ptp so legacy macvlan gateways are untouched.
 	if !util.IsNatGwRoutedVethMode(annotations) {
 		return
 	}
