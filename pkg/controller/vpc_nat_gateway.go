@@ -644,7 +644,8 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// WARNING: Updating the StatefulSet Pod template triggers NAT GW Pod recreation.
 	// TODO: support hot update of runtime Pod annotations directly via patch
 	routedVethChanged := oldSts != nil && routedVethAnnotationsChanged(oldSts.Spec.Template.Annotations, newSts.Spec.Template.Annotations)
-	if gwChanged || needRestartRecovery || routedVethChanged {
+	replicasChanged := oldSts != nil && !reflect.DeepEqual(oldSts.Spec.Replicas, newSts.Spec.Replicas)
+	if gwChanged || needRestartRecovery || routedVethChanged || replicasChanged {
 		podTemplateChanged := !reflect.DeepEqual(oldSts.Spec.Template, newSts.Spec.Template)
 		klog.Warningf("updating NAT gateway StatefulSet %s/%s: gateway spec changed=%t, restart recovery=%t, container restart count=%d, pod template changed=%t; a changed pod template triggers Pod recreation",
 			newSts.Namespace, newSts.Name, gwChanged, needRestartRecovery, natGwPodContainerRestartCount, podTemplateChanged)
@@ -1454,8 +1455,12 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	}
 
 	// Generate StatefulSet Pod template annotations.
-	// User-defined annotations (gw.Spec.Annotations) are used as base, system annotations are set on top.
-	templateAnnotations, err := util.GenNatGwPodAnnotations(gw.Spec.Annotations, gw, externalNadNamespace, externalNadName, eth0SubnetProvider, additionalNetworks)
+	// User-defined annotations (gw.Spec.Annotations) > metadata.annotations > controller defaults;
+	// system annotations are set on top.
+	effectiveGw := *gw
+	effectiveGw.Spec.Replicas = c.resolveNatGwReplicas(gw)
+	effectiveSpecAnnotations := c.buildNatGwSpecAnnotationsWithDefaults(gw)
+	templateAnnotations, err := util.GenNatGwPodAnnotations(effectiveSpecAnnotations, &effectiveGw, externalNadNamespace, externalNadName, eth0SubnetProvider, additionalNetworks)
 	if err != nil {
 		klog.Errorf("vpc nat gateway annotation generation failed: %s", err.Error())
 		return nil, err
@@ -1604,7 +1609,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 			Labels:    labels,
 		},
 		Spec: v1.StatefulSetSpec{
-			Replicas: ptr.To(util.GetNatGwReplicas(gw)),
+			Replicas: ptr.To(c.resolveNatGwReplicas(gw)),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: labels,
 			},
@@ -1703,6 +1708,59 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	}
 
 	return sts, nil
+}
+
+func (c *Controller) buildNatGwSpecAnnotationsWithDefaults(gw *kubeovnv1.VpcNatGateway) map[string]string {
+	merged := make(map[string]string, len(gw.Spec.Annotations)+6)
+	for k, v := range gw.Spec.Annotations {
+		merged[k] = v
+	}
+	// Preserve CR metadata.annotations precedence over controller-level defaults.
+	for _, key := range []string{
+		util.VpcNatGatewayExternalAttachmentModeAnnotation,
+		util.VpcNatGatewayTransportNetworkAnnotation,
+		util.VpcNatGatewayWanDeviceAnnotation,
+		util.VpcNatGatewayWanGatewayAnnotation,
+		util.VpcNatGatewayWanTableAnnotation,
+	} {
+		if _, exists := merged[key]; !exists && gw.Annotations != nil {
+			if val, ok := gw.Annotations[key]; ok {
+				merged[key] = val
+			}
+		}
+	}
+	c.applyNatGwDefaultConfig(merged)
+	return merged
+}
+
+func (c *Controller) applyNatGwDefaultConfig(annotations map[string]string) {
+	if c.config == nil || annotations == nil {
+		return
+	}
+	defaults := []struct {
+		key string
+		val string
+	}{
+		{util.VpcNatGatewayExternalAttachmentModeAnnotation, c.config.NatGwExternalAttachmentMode},
+		{util.VpcNatGatewayTransportNetworkAnnotation, c.config.NatGwTransportNetwork},
+		{util.VpcNatGatewayWanDeviceAnnotation, c.config.NatGwWanDevice},
+		{util.VpcNatGatewayWanGatewayAnnotation, c.config.NatGwWanGateway},
+	}
+	for _, d := range defaults {
+		if d.val != "" && annotations[d.key] == "" {
+			annotations[d.key] = d.val
+		}
+	}
+	if c.config.NatGwWanTable > 0 && annotations[util.VpcNatGatewayWanTableAnnotation] == "" {
+		annotations[util.VpcNatGatewayWanTableAnnotation] = strconv.Itoa(c.config.NatGwWanTable)
+	}
+}
+
+func (c *Controller) resolveNatGwReplicas(gw *kubeovnv1.VpcNatGateway) int32 {
+	if gw.Spec.Replicas == 0 && c.config != nil && c.config.NatGwReplicas > 0 {
+		return c.config.NatGwReplicas
+	}
+	return util.GetNatGwReplicas(gw)
 }
 
 // getExternalSubnetNad returns the namespace and name of the NetworkAttachmentDefinition associated with

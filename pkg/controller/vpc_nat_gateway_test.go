@@ -1173,3 +1173,55 @@ func TestCleanRateAndBurstLimit(t *testing.T) {
 	require.Equal(t, "fallback", cleanBurstLimit("abc", "fallback"))
 	require.Equal(t, "fallback", cleanBurstLimit("", "fallback"))
 }
+
+func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
+	t.Parallel()
+
+	ctrl := &Controller{
+		config: &Configuration{
+			NatGwExternalAttachmentMode: util.NatGwExternalAttachmentModeRoutedVeth,
+			NatGwTransportNetwork:       "kube-system/default-ptp",
+			NatGwWanDevice:              "bond0.2000",
+			NatGwWanGateway:             "117.149.249.65",
+			NatGwWanTable:               2000,
+			NatGwReplicas:               2,
+		},
+	}
+
+	// 1. Bare CR inherits all controller-level defaults.
+	bareGw := &kubeovnv1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-bare"},
+	}
+	annBare := ctrl.buildNatGwSpecAnnotationsWithDefaults(bareGw)
+	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annBare[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, "kube-system/default-ptp", annBare[util.VpcNatGatewayTransportNetworkAnnotation])
+	require.Equal(t, "bond0.2000", annBare[util.VpcNatGatewayWanDeviceAnnotation])
+	require.Equal(t, "117.149.249.65", annBare[util.VpcNatGatewayWanGatewayAnnotation])
+	require.Equal(t, "2000", annBare[util.VpcNatGatewayWanTableAnnotation])
+	require.Equal(t, int32(2), ctrl.resolveNatGwReplicas(bareGw))
+
+	// 2. CR metadata.annotations overrides controller defaults; spec.annotations overrides both.
+	overrideGw := &kubeovnv1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gw-override",
+			Annotations: map[string]string{
+				util.VpcNatGatewayWanDeviceAnnotation:  "bond0.2001",
+				util.VpcNatGatewayWanGatewayAnnotation: "117.149.249.129",
+			},
+		},
+		Spec: kubeovnv1.VpcNatGatewaySpec{
+			Replicas: 3,
+			Annotations: map[string]string{
+				util.VpcNatGatewayWanDeviceAnnotation: "bond0.2002",
+				util.VpcNatGatewayWanTableAnnotation:  "2002",
+			},
+		},
+	}
+	annOverride := ctrl.buildNatGwSpecAnnotationsWithDefaults(overrideGw)
+	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annOverride[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, "kube-system/default-ptp", annOverride[util.VpcNatGatewayTransportNetworkAnnotation])
+	require.Equal(t, "bond0.2002", annOverride[util.VpcNatGatewayWanDeviceAnnotation])
+	require.Equal(t, "117.149.249.129", annOverride[util.VpcNatGatewayWanGatewayAnnotation])
+	require.Equal(t, "2002", annOverride[util.VpcNatGatewayWanTableAnnotation])
+	require.Equal(t, int32(3), ctrl.resolveNatGwReplicas(overrideGw))
+}

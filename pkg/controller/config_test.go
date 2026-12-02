@@ -234,3 +234,58 @@ func TestResolveServiceFeatureGateDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigurationValidateNatGwDefaultFlags(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		cfg     Configuration
+		wantErr string
+	}{
+		{name: "empty defaults are valid"},
+		{
+			name: "valid routed-veth defaults",
+			cfg: Configuration{
+				NatGwExternalAttachmentMode: "routed-veth",
+				NatGwTransportNetwork:       "kube-system/natgw-ptp",
+				NatGwWanDevice:              "bond0.2000",
+				NatGwWanGateway:             "117.149.249.65",
+				NatGwWanTable:               2000,
+				NatGwReplicas:               2,
+			},
+		},
+		{
+			name:    "unsupported external attachment mode",
+			cfg:     Configuration{NatGwExternalAttachmentMode: "invalid-mode"},
+			wantErr: "unsupported --nat-gw-external-attachment-mode",
+		},
+		{
+			name:    "negative wan table",
+			cfg:     Configuration{NatGwWanTable: -1},
+			wantErr: "--nat-gw-wan-table must be non-negative",
+		},
+		{
+			name:    "negative replicas",
+			cfg:     Configuration{NatGwReplicas: -2},
+			wantErr: "--nat-gw-replicas must be non-negative",
+		},
+		{
+			name:    "invalid ipv4 wan gateway",
+			cfg:     Configuration{NatGwWanGateway: "not-an-ip"},
+			wantErr: "invalid IPv4 --nat-gw-wan-gateway",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.cfg.validateNatGwDefaultFlags()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
