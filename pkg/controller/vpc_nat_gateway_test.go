@@ -14,6 +14,8 @@ import (
 	"k8s.io/utils/ptr"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
+	kubeovninformerfactory "github.com/kubeovn/kube-ovn/pkg/client/informers/externalversions"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -1177,18 +1179,44 @@ func TestCleanRateAndBurstLimit(t *testing.T) {
 func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	t.Parallel()
 
+	kubeovnClient := kubeovnfake.NewSimpleClientset()
+	factory := kubeovninformerfactory.NewSharedInformerFactory(kubeovnClient, 0)
+	subnetInformer := factory.Kubeovn().V1().Subnets()
+	vlanInformer := factory.Kubeovn().V1().Vlans()
+	pnInformer := factory.Kubeovn().V1().ProviderNetworks()
+
+	require.NoError(t, pnInformer.Informer().GetIndexer().Add(&kubeovnv1.ProviderNetwork{
+		ObjectMeta: metav1.ObjectMeta{Name: "pn-bond0"},
+		Spec: kubeovnv1.ProviderNetworkSpec{
+			DefaultInterface: "bond0",
+		},
+	}))
+	require.NoError(t, vlanInformer.Informer().GetIndexer().Add(&kubeovnv1.Vlan{
+		ObjectMeta: metav1.ObjectMeta{Name: "vlan-2000"},
+		Spec: kubeovnv1.VlanSpec{
+			ID:       2000,
+			Provider: "pn-bond0",
+		},
+	}))
+	require.NoError(t, subnetInformer.Informer().GetIndexer().Add(&kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: util.GetNatGwExternalNetwork(nil)},
+		Spec: kubeovnv1.SubnetSpec{
+			Gateway: "117.149.249.65",
+			Vlan:    "vlan-2000",
+		},
+	}))
+
 	ctrl := &Controller{
 		config: &Configuration{
-			NatGwExternalAttachmentMode: util.NatGwExternalAttachmentModeRoutedVeth,
-			NatGwTransportNetwork:       "kube-system/default-ptp",
-			NatGwWanDevice:              "bond0.2000",
-			NatGwWanGateway:             "117.149.249.65",
-			NatGwWanTable:               2000,
-			NatGwReplicas:               2,
+			EnableNatGwHA:         true,
+			NatGwTransportNetwork: "kube-system/default-ptp",
 		},
+		subnetsLister:          subnetInformer.Lister(),
+		vlansLister:            vlanInformer.Lister(),
+		providerNetworksLister: pnInformer.Lister(),
 	}
 
-	// 1. Bare CR inherits all controller-level defaults.
+	// 1. Bare CR inherits HA defaults (routed-veth + 2 replicas) and derives WAN config from external Subnet/Vlan/ProviderNetwork.
 	bareGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: "gw-bare"},
 	}
@@ -1200,7 +1228,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.Equal(t, "2000", annBare[util.VpcNatGatewayWanTableAnnotation])
 	require.Equal(t, int32(2), ctrl.resolveNatGwReplicas(bareGw))
 
-	// 2. CR metadata.annotations overrides controller defaults; spec.annotations overrides both.
+	// 2. CR metadata.annotations overrides derived/controller defaults; spec.annotations overrides both.
 	overrideGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "gw-override",
@@ -1225,7 +1253,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.Equal(t, "2002", annOverride[util.VpcNatGatewayWanTableAnnotation])
 	require.Equal(t, int32(3), ctrl.resolveNatGwReplicas(overrideGw))
 
-	// 3. Explicit empty annotation values suppress controller defaults (including legacy opt-out).
+	// 3. Explicit empty annotation values suppress controller and subnet-derived defaults (including legacy opt-out).
 	emptyModeGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "gw-empty-mode",
@@ -1263,15 +1291,16 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.True(t, hasTable)
 	require.Empty(t, valTable)
 
-	// 4. In a mixed cluster (no global attachment mode default), transport/WAN defaults only apply
+	// 4. In a mixed cluster (HA disabled globally), transport/subnet-derived WAN defaults only apply
 	// to gateways that explicitly enable routed-veth.
 	mixedCtrl := &Controller{
 		config: &Configuration{
+			EnableNatGwHA:         false,
 			NatGwTransportNetwork: "kube-system/default-ptp",
-			NatGwWanDevice:        "bond0.2000",
-			NatGwWanGateway:       "117.149.249.65",
-			NatGwWanTable:         2000,
 		},
+		subnetsLister:          subnetInformer.Lister(),
+		vlansLister:            vlanInformer.Lister(),
+		providerNetworksLister: pnInformer.Lister(),
 	}
 	legacyGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: "gw-legacy"},
@@ -1282,6 +1311,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.NotContains(t, annLegacy, util.VpcNatGatewayWanDeviceAnnotation)
 	require.NotContains(t, annLegacy, util.VpcNatGatewayWanGatewayAnnotation)
 	require.NotContains(t, annLegacy, util.VpcNatGatewayWanTableAnnotation)
+	require.Equal(t, int32(1), mixedCtrl.resolveNatGwReplicas(legacyGw))
 
 	optInGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1297,4 +1327,14 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.Equal(t, "bond0.2000", annOptIn[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.65", annOptIn[util.VpcNatGatewayWanGatewayAnnotation])
 	require.Equal(t, "2000", annOptIn[util.VpcNatGatewayWanTableAnnotation])
+	require.Equal(t, int32(1), mixedCtrl.resolveNatGwReplicas(optInGw))
+}
+
+func TestDeriveNatGwWanDevice(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, "bond0.2000", deriveNatGwWanDevice("bond0", 2000))
+	require.Equal(t, "bond0.2000", deriveNatGwWanDevice("bond0.2000", 2000))
+	require.Equal(t, "eth1", deriveNatGwWanDevice("eth1", 0))
+	require.Equal(t, "", deriveNatGwWanDevice("", 2000))
 }

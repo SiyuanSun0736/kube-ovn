@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"reflect"
 	"regexp"
@@ -1710,12 +1711,37 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	return sts, nil
 }
 
+const natGwHAReplicas int32 = 2
+
+func setAnnotationIfMissing(annotations map[string]string, key, val string) {
+	if annotations == nil || val == "" {
+		return
+	}
+	if _, exists := annotations[key]; !exists {
+		annotations[key] = val
+	}
+}
+
+func deriveNatGwWanDevice(defaultInterface string, vlanID int) string {
+	baseIf := strings.TrimSpace(defaultInterface)
+	if baseIf == "" {
+		return ""
+	}
+	if vlanID <= 0 {
+		return baseIf
+	}
+	if _, err := util.ExtractVlanIDFromInterface(baseIf); err == nil {
+		return baseIf
+	}
+	return fmt.Sprintf("%s.%d", baseIf, vlanID)
+}
+
 func (c *Controller) buildNatGwSpecAnnotationsWithDefaults(gw *kubeovnv1.VpcNatGateway) map[string]string {
 	merged := make(map[string]string, len(gw.Spec.Annotations)+6)
 	for k, v := range gw.Spec.Annotations {
 		merged[k] = v
 	}
-	// Preserve CR metadata.annotations precedence over controller-level defaults.
+	// Preserve CR metadata.annotations precedence over controller-level and subnet-derived defaults.
 	for _, key := range []string{
 		util.VpcNatGatewayExternalAttachmentModeAnnotation,
 		util.VpcNatGatewayTransportNetworkAnnotation,
@@ -1729,41 +1755,75 @@ func (c *Controller) buildNatGwSpecAnnotationsWithDefaults(gw *kubeovnv1.VpcNatG
 			}
 		}
 	}
-	c.applyNatGwDefaultConfig(merged)
+	c.applyNatGwDefaultConfig(gw, merged)
 	return merged
 }
 
-func (c *Controller) applyNatGwDefaultConfig(annotations map[string]string) {
-	if c.config == nil || annotations == nil {
+func (c *Controller) applyNatGwDefaultConfig(gw *kubeovnv1.VpcNatGateway, annotations map[string]string) {
+	if annotations == nil {
 		return
 	}
-	setDefaultIfMissing := func(key, val string) {
-		if val == "" {
-			return
-		}
-		if _, exists := annotations[key]; !exists {
-			annotations[key] = val
-		}
+	if c.config != nil && c.config.EnableNatGwHA {
+		setAnnotationIfMissing(annotations, util.VpcNatGatewayExternalAttachmentModeAnnotation, util.NatGwExternalAttachmentModeRoutedVeth)
 	}
-
-	setDefaultIfMissing(util.VpcNatGatewayExternalAttachmentModeAnnotation, c.config.NatGwExternalAttachmentMode)
 	// Restrict transport and WAN defaults to routed-veth gateways so legacy gateways
 	// in mixed clusters do not receive unrelated annotations that trigger Pod recreation.
 	if !util.IsNatGwRoutedVethMode(annotations) {
 		return
 	}
-
-	setDefaultIfMissing(util.VpcNatGatewayTransportNetworkAnnotation, c.config.NatGwTransportNetwork)
-	setDefaultIfMissing(util.VpcNatGatewayWanDeviceAnnotation, c.config.NatGwWanDevice)
-	setDefaultIfMissing(util.VpcNatGatewayWanGatewayAnnotation, c.config.NatGwWanGateway)
-	if c.config.NatGwWanTable > 0 {
-		setDefaultIfMissing(util.VpcNatGatewayWanTableAnnotation, strconv.Itoa(c.config.NatGwWanTable))
+	if c.config != nil {
+		setAnnotationIfMissing(annotations, util.VpcNatGatewayTransportNetworkAnnotation, c.config.NatGwTransportNetwork)
 	}
+	c.applyNatGwSubnetWanDefaults(gw, annotations)
+}
+
+func (c *Controller) applyNatGwSubnetWanDefaults(gw *kubeovnv1.VpcNatGateway, annotations map[string]string) {
+	if gw == nil || annotations == nil || c.subnetsLister == nil {
+		return
+	}
+	externalSubnetName := util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)
+	externalSubnet, err := c.subnetsLister.Get(externalSubnetName)
+	if err != nil {
+		if !k8serrors.IsNotFound(err) {
+			klog.Warningf("failed to get external subnet %s for NAT gateway %s WAN defaults: %v", externalSubnetName, gw.Name, err)
+		}
+		return
+	}
+
+	if v4Gw, _ := util.SplitStringIP(externalSubnet.Spec.Gateway); v4Gw != "" && net.ParseIP(v4Gw).To4() != nil {
+		setAnnotationIfMissing(annotations, util.VpcNatGatewayWanGatewayAnnotation, v4Gw)
+	}
+
+	if externalSubnet.Spec.Vlan == "" || c.vlansLister == nil {
+		return
+	}
+	vlan, err := c.vlansLister.Get(externalSubnet.Spec.Vlan)
+	if err != nil {
+		if !k8serrors.IsNotFound(err) {
+			klog.Warningf("failed to get vlan %s for external subnet %s WAN defaults: %v", externalSubnet.Spec.Vlan, externalSubnetName, err)
+		}
+		return
+	}
+	if vlan.Spec.ID > 0 {
+		setAnnotationIfMissing(annotations, util.VpcNatGatewayWanTableAnnotation, strconv.Itoa(vlan.Spec.ID))
+	}
+
+	if vlan.Spec.Provider == "" || c.providerNetworksLister == nil {
+		return
+	}
+	pn, err := c.providerNetworksLister.Get(vlan.Spec.Provider)
+	if err != nil {
+		if !k8serrors.IsNotFound(err) {
+			klog.Warningf("failed to get provider network %s for vlan %s WAN defaults: %v", vlan.Spec.Provider, vlan.Name, err)
+		}
+		return
+	}
+	setAnnotationIfMissing(annotations, util.VpcNatGatewayWanDeviceAnnotation, deriveNatGwWanDevice(pn.Spec.DefaultInterface, vlan.Spec.ID))
 }
 
 func (c *Controller) resolveNatGwReplicas(gw *kubeovnv1.VpcNatGateway) int32 {
-	if gw.Spec.Replicas == 0 && c.config != nil && c.config.NatGwReplicas > 0 {
-		return c.config.NatGwReplicas
+	if gw.Spec.Replicas == 0 && c.config != nil && c.config.EnableNatGwHA {
+		return natGwHAReplicas
 	}
 	return util.GetNatGwReplicas(gw)
 }

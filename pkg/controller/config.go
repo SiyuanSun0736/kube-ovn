@@ -4,7 +4,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"strings"
 	"time"
@@ -105,14 +104,12 @@ type Configuration struct {
 	// EnableGwNftableLanipVip additionally serves every gateway-bound Service through the
 	// gateway's lanIP (nftables only, no routes and no loopback addresses needed).
 	EnableGwNftableLanipVip bool
-	// NatGwExternalAttachmentMode sets the default external attachment mode (e.g. "routed-veth")
-	// for VpcNatGateway when not explicitly annotated on the CR.
-	NatGwExternalAttachmentMode string
+	// EnableNatGwHA enables high-availability defaults for VpcNatGateway (defaults to
+	// routed-veth external attachment and 2 replicas unless explicitly overridden on the CR).
+	EnableNatGwHA bool
+	// NatGwTransportNetwork sets the default transport NetworkAttachmentDefinition
+	// (namespace/name) for routed-veth VpcNatGateway when not explicitly annotated on the CR.
 	NatGwTransportNetwork       string
-	NatGwWanDevice              string
-	NatGwWanGateway             string
-	NatGwWanTable               int
-	NatGwReplicas               int32
 	EnableBgpLbVip              bool
 	EnableOVNLBPreferLocal      bool
 	EnableMetrics               bool
@@ -219,12 +216,8 @@ func ParseFlags() (*Configuration, error) {
 		argEnableGwNftableLbSvc        = pflag.Bool("enable-gw-nftable-lb-svc", true, "Enable LoadBalancer Service backed by VPC NAT Gateway nftables share DNAT: the gateway pod serves the Service's EIP identities (its ingress IP), replacing a load-balancer Pod")
 		argEnableGwNftableSvcClusterIP = pflag.Bool("enable-gw-nftable-svc-cluster-ip", true, "Serve Service ClusterIP identities through VPC NAT Gateway nftables share DNAT instead of the OVN switch load balancers")
 		argEnableGwNftableLanipVip     = pflag.Bool("enable-gw-nftable-lanip-vip", true, "Additionally serve every Service bound to a VPC NAT Gateway through the gateway's lanIP (nftables): the lanIP becomes a shared frontend where Services with the same port+protocol merge their backends; needs no routes and combines with every other load balancer mode")
-		argNatGwExternalAttachmentMode = pflag.String("nat-gw-external-attachment-mode", "", "Default external attachment mode (e.g. routed-veth) for VpcNatGateway when not explicitly annotated")
+		argEnableNatGwHA               = pflag.Bool("enable-nat-gw-ha", false, "Enable high-availability defaults for VpcNatGateway (routed-veth external attachment and 2 replicas when not explicitly overridden on the CR)")
 		argNatGwTransportNetwork       = pflag.String("nat-gw-transport-network", "", "Default transport NetworkAttachmentDefinition (namespace/name) for routed-veth VpcNatGateway when not explicitly annotated")
-		argNatGwWanDevice              = pflag.String("nat-gw-wan-device", "", "Default WAN egress device for routed-veth VpcNatGateway when not explicitly annotated")
-		argNatGwWanGateway             = pflag.String("nat-gw-wan-gateway", "", "Default WAN gateway IP for routed-veth VpcNatGateway when not explicitly annotated")
-		argNatGwWanTable               = pflag.Int("nat-gw-wan-table", 0, "Default WAN policy routing table ID for routed-veth VpcNatGateway when not explicitly annotated")
-		argNatGwReplicas               = pflag.Int32("nat-gw-replicas", 0, "Default StatefulSet replica count for VpcNatGateway when spec.replicas is unset (0)")
 		argEnableBgpLbVip              = pflag.Bool("enable-bgp-lb-vip", false, "Enable BGP LB EIP mode: allocates a LoadBalancer external IP via a VIP CR (type=bgp_lb_vip) on a non-OVN subnet and announces it through the BGP speaker. No lb-svc Pod is created. Mutually exclusive with --enable-lb-svc")
 		argEnableOVNLBPreferLocal      = pflag.Bool("enable-ovn-lb-prefer-local", false, "Whether to support ovn loadbalancer prefer local")
 		argEnableMetrics               = pflag.Bool("enable-metrics", true, "Whether to support metrics query")
@@ -338,12 +331,8 @@ func ParseFlags() (*Configuration, error) {
 		EnableGwNftableLbSvc:           *argEnableGwNftableLbSvc,
 		EnableGwNftableSvcClusterIP:    *argEnableGwNftableSvcClusterIP,
 		EnableGwNftableLanipVip:        *argEnableGwNftableLanipVip,
-		NatGwExternalAttachmentMode:    *argNatGwExternalAttachmentMode,
+		EnableNatGwHA:                  *argEnableNatGwHA,
 		NatGwTransportNetwork:          *argNatGwTransportNetwork,
-		NatGwWanDevice:                 *argNatGwWanDevice,
-		NatGwWanGateway:                *argNatGwWanGateway,
-		NatGwWanTable:                  *argNatGwWanTable,
-		NatGwReplicas:                  *argNatGwReplicas,
 		EnableBgpLbVip:                 *argEnableBgpLbVip,
 		EnableOVNLBPreferLocal:         *argEnableOVNLBPreferLocal,
 		EnableMetrics:                  *argEnableMetrics,
@@ -439,27 +428,7 @@ func (config *Configuration) validateModeFlags() error {
 	if config.EnableBgpLbVip && config.EnablePodLbSvc {
 		return errors.New("--enable-bgp-lb-vip and --enable-lb-svc are mutually exclusive")
 	}
-	if err := config.validateNatGwDefaultFlags(); err != nil {
-		return err
-	}
 
-	return nil
-}
-
-func (config *Configuration) validateNatGwDefaultFlags() error {
-	if config.NatGwExternalAttachmentMode != "" && config.NatGwExternalAttachmentMode != util.NatGwExternalAttachmentModeRoutedVeth {
-		return fmt.Errorf("unsupported --nat-gw-external-attachment-mode %q: only %q is supported",
-			config.NatGwExternalAttachmentMode, util.NatGwExternalAttachmentModeRoutedVeth)
-	}
-	if config.NatGwWanTable < 0 {
-		return fmt.Errorf("--nat-gw-wan-table must be non-negative, got %d", config.NatGwWanTable)
-	}
-	if config.NatGwReplicas < 0 {
-		return fmt.Errorf("--nat-gw-replicas must be non-negative, got %d", config.NatGwReplicas)
-	}
-	if config.NatGwWanGateway != "" && net.ParseIP(config.NatGwWanGateway).To4() == nil {
-		return fmt.Errorf("invalid IPv4 --nat-gw-wan-gateway %q", config.NatGwWanGateway)
-	}
 	return nil
 }
 
