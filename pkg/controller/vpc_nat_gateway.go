@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"reflect"
 	"regexp"
@@ -1720,116 +1719,12 @@ func setAnnotationIfMissing(annotations map[string]string, key, val string) {
 	}
 }
 
-func deriveNatGwWanDevice(defaultInterface string, vlanID int) string {
-	baseIf := strings.TrimSpace(defaultInterface)
-	if baseIf == "" {
-		return ""
-	}
-	if vlanID <= 0 {
-		return baseIf
-	}
-	if _, err := util.ExtractVlanIDFromInterface(baseIf); err == nil {
-		return baseIf
-	}
-	return fmt.Sprintf("%s.%d", baseIf, vlanID)
-}
-
 func (c *Controller) buildNatGwSpecAnnotationsWithDefaults(gw *kubeovnv1.VpcNatGateway) map[string]string {
-	merged := make(map[string]string, len(gw.Spec.Annotations)+5)
+	merged := make(map[string]string, len(gw.Spec.Annotations))
 	for k, v := range gw.Spec.Annotations {
 		merged[k] = v
 	}
-	c.applyNatGwDefaultConfig(gw, merged)
 	return merged
-}
-
-func (c *Controller) applyNatGwDefaultConfig(gw *kubeovnv1.VpcNatGateway, annotations map[string]string) {
-	if annotations == nil {
-		return
-	}
-	// Default mode is macvlan when unspecified; only inject transport and WAN defaults
-	// for gateways that explicitly opt into ptp so legacy macvlan gateways are untouched.
-	if !util.IsNatGwRoutedVethMode(annotations) {
-		return
-	}
-	c.applyNatGwSubnetWanDefaults(gw, annotations)
-}
-
-func (c *Controller) applyNatGwSubnetWanDefaults(gw *kubeovnv1.VpcNatGateway, annotations map[string]string) {
-	if gw == nil || annotations == nil || c.subnetsLister == nil {
-		return
-	}
-	externalSubnetName := util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)
-	externalSubnet, err := c.subnetsLister.Get(externalSubnetName)
-	if err != nil {
-		if !k8serrors.IsNotFound(err) {
-			klog.Warningf("failed to get external subnet %s for NAT gateway %s WAN defaults: %v", externalSubnetName, gw.Name, err)
-		}
-		return
-	}
-
-	if v4Gw, _ := util.SplitStringIP(externalSubnet.Spec.Gateway); v4Gw != "" && net.ParseIP(v4Gw).To4() != nil {
-		setAnnotationIfMissing(annotations, util.VpcNatGatewayWanGatewayAnnotation, v4Gw)
-	}
-
-	if externalSubnet.Spec.Vlan == "" || c.vlansLister == nil {
-		c.applyNatGwNadWanDefaults(externalSubnet, annotations)
-		return
-	}
-	vlan, err := c.vlansLister.Get(externalSubnet.Spec.Vlan)
-	if err != nil {
-		if !k8serrors.IsNotFound(err) {
-			klog.Warningf("failed to get vlan %s for external subnet %s WAN defaults: %v", externalSubnet.Spec.Vlan, externalSubnetName, err)
-		}
-		return
-	}
-	if vlan.Spec.ID > 0 {
-		setAnnotationIfMissing(annotations, util.VpcNatGatewayWanTableAnnotation, strconv.Itoa(vlan.Spec.ID))
-	}
-
-	if vlan.Spec.Provider == "" || c.providerNetworksLister == nil {
-		return
-	}
-	pn, err := c.providerNetworksLister.Get(vlan.Spec.Provider)
-	if err != nil {
-		if !k8serrors.IsNotFound(err) {
-			klog.Warningf("failed to get provider network %s for vlan %s WAN defaults: %v", vlan.Spec.Provider, vlan.Name, err)
-		}
-		return
-	}
-	setAnnotationIfMissing(annotations, util.VpcNatGatewayWanDeviceAnnotation, deriveNatGwWanDevice(pn.Spec.DefaultInterface, vlan.Spec.ID))
-}
-
-func (c *Controller) applyNatGwNadWanDefaults(externalSubnet *kubeovnv1.Subnet, annotations map[string]string) {
-	if externalSubnet == nil || annotations == nil || c.netAttachLister == nil {
-		return
-	}
-	parts := strings.Split(externalSubnet.Spec.Provider, ".")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return
-	}
-	nad, err := c.netAttachLister.NetworkAttachmentDefinitions(parts[1]).Get(parts[0])
-	if err != nil {
-		if !k8serrors.IsNotFound(err) {
-			klog.Warningf("failed to get NAD %s/%s for external subnet %s WAN defaults: %v", parts[1], parts[0], externalSubnet.Name, err)
-		}
-		return
-	}
-	var cfg struct {
-		Master string `json:"master"`
-	}
-	if err := json.Unmarshal([]byte(nad.Spec.Config), &cfg); err != nil {
-		klog.Warningf("failed to parse NAD %s/%s config for external subnet %s WAN defaults: %v", parts[1], parts[0], externalSubnet.Name, err)
-		return
-	}
-	master := strings.TrimSpace(cfg.Master)
-	if master == "" {
-		return
-	}
-	setAnnotationIfMissing(annotations, util.VpcNatGatewayWanDeviceAnnotation, master)
-	if vlanID, err := util.ExtractVlanIDFromInterface(master); err == nil && vlanID > 0 {
-		setAnnotationIfMissing(annotations, util.VpcNatGatewayWanTableAnnotation, strconv.Itoa(vlanID))
-	}
 }
 
 // getExternalSubnetNad returns the namespace and name of the NetworkAttachmentDefinition associated with

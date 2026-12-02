@@ -1277,56 +1277,10 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		},
 	}
 	annEmptyWan := ctrl.buildNatGwSpecAnnotationsWithDefaults(emptyWanGw)
-	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annEmptyWan[util.VpcNatGatewayExternalAttachmentModeAnnotation])
 	valDev, hasDev := annEmptyWan[util.VpcNatGatewayWanDeviceAnnotation]
 	require.True(t, hasDev)
 	require.Empty(t, valDev)
-	require.Equal(t, "117.149.249.65", annEmptyWan[util.VpcNatGatewayWanGatewayAnnotation])
 	valTable, hasTable := annEmptyWan[util.VpcNatGatewayWanTableAnnotation]
 	require.True(t, hasTable)
 	require.Empty(t, valTable)
-
-	// 4. When EnableNatGwPtp is unset, subnet-derived WAN defaults only apply
-	// to gateways that explicitly enable ptp.
-	mixedCtrl := &Controller{
-		config:                 &Configuration{},
-		subnetsLister:          subnetInformer.Lister(),
-		vlansLister:            vlanInformer.Lister(),
-		providerNetworksLister: pnInformer.Lister(),
-	}
-	legacyGw := &kubeovnv1.VpcNatGateway{
-		ObjectMeta: metav1.ObjectMeta{Name: "gw-legacy"},
-	}
-	annLegacy := mixedCtrl.buildNatGwSpecAnnotationsWithDefaults(legacyGw)
-	require.NotContains(t, annLegacy, util.VpcNatGatewayExternalAttachmentModeAnnotation)
-	require.NotContains(t, annLegacy, util.VpcNatGatewayWanDeviceAnnotation)
-	require.NotContains(t, annLegacy, util.VpcNatGatewayWanGatewayAnnotation)
-	require.NotContains(t, annLegacy, util.VpcNatGatewayWanTableAnnotation)
-	require.Equal(t, int32(1), util.GetNatGwReplicas(legacyGw))
-
-	optInGw := &kubeovnv1.VpcNatGateway{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "gw-ptp-optin",
-		},
-		Spec: kubeovnv1.VpcNatGatewaySpec{
-			Annotations: map[string]string{
-				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
-			},
-		},
-	}
-	annOptIn := mixedCtrl.buildNatGwSpecAnnotationsWithDefaults(optInGw)
-	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annOptIn[util.VpcNatGatewayExternalAttachmentModeAnnotation])
-	require.Equal(t, "bond0.2000", annOptIn[util.VpcNatGatewayWanDeviceAnnotation])
-	require.Equal(t, "117.149.249.65", annOptIn[util.VpcNatGatewayWanGatewayAnnotation])
-	require.Equal(t, "2000", annOptIn[util.VpcNatGatewayWanTableAnnotation])
-	require.Equal(t, int32(1), util.GetNatGwReplicas(optInGw))
-}
-
-func TestDeriveNatGwWanDevice(t *testing.T) {
-	t.Parallel()
-
-	require.Equal(t, "bond0.2000", deriveNatGwWanDevice("bond0", 2000))
-	require.Equal(t, "bond0.2000", deriveNatGwWanDevice("bond0.2000", 2000))
-	require.Equal(t, "eth1", deriveNatGwWanDevice("eth1", 0))
-	require.Equal(t, "", deriveNatGwWanDevice("", 2000))
 }
