@@ -3,8 +3,10 @@
 package daemon
 
 import (
+	"errors"
 	"net"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/containernetworking/plugins/pkg/ns"
@@ -113,13 +115,37 @@ func TestExtractManagedRoutedVethEIPs(t *testing.T) {
 	}, claimed)
 }
 
+func hasRequiredNetnsCaps() bool {
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		return false
+	}
+	const requiredMask = (1 << unix.CAP_NET_ADMIN) | (1 << unix.CAP_SYS_ADMIN)
+	return (data[0].Effective & requiredMask) == requiredMask
+}
+
+func isNetnsPermissionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || os.IsPermission(err) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "operation not permitted") || strings.Contains(msg, "permission denied")
+}
+
 func TestRoutedVethBootstrapAndCleanupNetns(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("requires root privileges to create isolated netns")
+	if os.Geteuid() != 0 || !hasRequiredNetnsCaps() {
+		t.Skip("requires root with CAP_SYS_ADMIN and CAP_NET_ADMIN to create isolated netns")
 	}
 	resetRoutedVethState(t)
 
 	testNS, err := testutils.NewNS()
+	if isNetnsPermissionErr(err) {
+		t.Skipf("skipping isolated netns test without mount/namespace privileges: %v", err)
+	}
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_ = testNS.Close()
