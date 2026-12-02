@@ -413,18 +413,33 @@ func (c *Controller) resyncLocalIptablesEipRoutes() {
 	}
 }
 
-// hasNatGwPodOnLocalNode checks if the NAT GW pod for the given NatGwDp is scheduled on the local node.
-// NAT GW pod name is generated from NatGwDp field using the pattern: vpc-nat-gw-{natGwDp}-0
-// Note: This only checks NodeName, not pod phase. The caller should check EIP Ready status
-// to ensure the NAT GW pod has successfully configured iptables rules.
+// hasNatGwPodOnLocalNode checks if any non-routed-veth (macvlan) NAT GW pod for the given
+// NatGwDp is scheduled on the local node.
+// Note: This only checks NodeName and attachment mode, not pod phase. The caller should check
+// EIP Ready status to ensure the NAT GW pod has successfully configured iptables rules.
 func (c *Controller) hasNatGwPodOnLocalNode(natGwDp string) bool {
-	if natGwDp == "" {
+	if natGwDp == "" || c.podsLister == nil {
 		return false
 	}
 
-	// In the current vpc-nat-gw CRD implementation, the StatefulSet has replicas=1,
-	// so there is only one NAT GW pod running at any time. The pod name is deterministic
-	// with suffix "-0" (e.g., vpc-nat-gw-mygateway-0).
+	pods, err := c.podsLister.List(labels.SelectorFromSet(labels.Set{
+		util.VpcNatGatewayLabel:     "true",
+		util.VpcNatGatewayNameLabel: natGwDp,
+	}))
+	if err != nil {
+		klog.Errorf("failed to list NAT GW pods for %s: %v", natGwDp, err)
+	} else {
+		for _, pod := range pods {
+			if pod.Spec.NodeName == c.config.NodeName && !util.IsNatGwRoutedVethMode(pod.Annotations) {
+				return true
+			}
+		}
+		if len(pods) > 0 {
+			return false
+		}
+	}
+
+	// Fallback to legacy -0 pod name lookup for single-replica pods/fixtures without gateway labels.
 	podName := util.GenNatGwPodName(natGwDp)
 	pod, err := c.podsLister.Pods(c.config.PodNamespace).Get(podName)
 	if err != nil {
@@ -432,7 +447,7 @@ func (c *Controller) hasNatGwPodOnLocalNode(natGwDp string) bool {
 		return false
 	}
 
-	return pod.Spec.NodeName == c.config.NodeName
+	return pod.Spec.NodeName == c.config.NodeName && !util.IsNatGwRoutedVethMode(pod.Annotations)
 }
 
 // shouldEnqueueIptablesEip checks if an EIP should be enqueued for route processing.
@@ -465,13 +480,9 @@ func (c *Controller) isRoutedVethIptablesEip(eip *kubeovnv1.IptablesEIP) bool {
 	return false
 }
 
-// buildEipRouteInfo builds eipRouteInfo from an EIP object.
-// Returns nil if the EIP cannot be processed (e.g., subnet not found or no master annotation).
-func (c *Controller) buildEipRouteInfo(eip *kubeovnv1.IptablesEIP) *eipRouteInfo {
+// buildMacvlanEipRouteInfo builds eipRouteInfo from an EIP object without checking routed-veth mode.
+func (c *Controller) buildMacvlanEipRouteInfo(eip *kubeovnv1.IptablesEIP) *eipRouteInfo {
 	if eip.Spec.V4ip == "" {
-		return nil
-	}
-	if c.isRoutedVethIptablesEip(eip) {
 		return nil
 	}
 
@@ -498,6 +509,16 @@ func (c *Controller) buildEipRouteInfo(eip *kubeovnv1.IptablesEIP) *eipRouteInfo
 		v4ip:        eip.Spec.V4ip,
 		macvlanName: macvlanName,
 	}
+}
+
+// buildEipRouteInfo builds eipRouteInfo from an EIP object.
+// Returns nil if the EIP belongs to a routed-veth gateway, or cannot be processed
+// (e.g., subnet not found or no master annotation).
+func (c *Controller) buildEipRouteInfo(eip *kubeovnv1.IptablesEIP) *eipRouteInfo {
+	if eip.Spec.V4ip == "" || c.isRoutedVethIptablesEip(eip) {
+		return nil
+	}
+	return c.buildMacvlanEipRouteInfo(eip)
 }
 
 // enqueueAddIptablesEip handles add events for IptablesEIP.
@@ -676,8 +697,12 @@ func (c *Controller) syncIptablesEipRoute(info eipRouteInfo) error {
 	}
 
 	// Skip routed-veth EIPs: their host routes are managed on host veth by reconcileNatGwRoutedVeth.
+	// Also clean up any leftover macvlan route if the gateway switched from macvlan to routed-veth.
 	if c.isRoutedVethIptablesEip(eip) {
-		klog.V(3).Infof("iptables-eip %s belongs to routed-veth NAT GW %s, skipping macvlan route", info.eipName, eip.Spec.NatGwDp)
+		klog.V(3).Infof("iptables-eip %s belongs to routed-veth NAT GW %s, cleaning up any stale macvlan route", info.eipName, eip.Spec.NatGwDp)
+		if err := deleteEIPRoute(info.v4ip, info.macvlanName); err != nil {
+			klog.V(3).Infof("failed to delete stale macvlan route for routed-veth EIP %s (may not exist): %v", info.eipName, err)
+		}
 		return nil
 	}
 
@@ -720,7 +745,7 @@ func getNatGwNameFromPod(pod *corev1.Pod) string {
 // enqueueEipsForNatGw enqueues all EIPs associated with the given NAT GW for route processing.
 // This is called when a NAT GW pod node changes or phase changes.
 // The EIP handler will decide whether to add or delete routes based on current state.
-func (c *Controller) enqueueEipsForNatGw(natGwName string) {
+func (c *Controller) enqueueEipsForNatGw(natGwName string, includeRoutedVeth bool) {
 	eips, err := c.iptablesEipsLister.List(labels.SelectorFromSet(labels.Set{
 		util.VpcNatGatewayNameLabel: natGwName,
 	}))
@@ -733,7 +758,12 @@ func (c *Controller) enqueueEipsForNatGw(natGwName string) {
 		if !shouldEnqueueIptablesEip(eip) {
 			continue
 		}
-		info := c.buildEipRouteInfo(eip)
+		var info *eipRouteInfo
+		if includeRoutedVeth {
+			info = c.buildMacvlanEipRouteInfo(eip)
+		} else {
+			info = c.buildEipRouteInfo(eip)
+		}
 		if info == nil {
 			continue
 		}
@@ -746,7 +776,7 @@ func (c *Controller) enqueueEipsForNatGw(natGwName string) {
 // When a NAT GW pod moves to/from this node or phase changes, enqueue all its EIPs for route processing.
 // The EIP handler will decide whether to add or delete routes based on current pod location.
 func (c *Controller) handleNatGwPodUpdate(oldPod, newPod *corev1.Pod) {
-	if !isVpcNatGwPod(newPod) || util.IsNatGwRoutedVethMode(newPod.Annotations) {
+	if !isVpcNatGwPod(newPod) {
 		return
 	}
 
@@ -763,10 +793,19 @@ func (c *Controller) handleNatGwPodUpdate(oldPod, newPod *corev1.Pod) {
 		return
 	}
 
+	if util.IsNatGwRoutedVethMode(newPod.Annotations) {
+		// If the pod transitioned from macvlan to routed-veth, enqueue cleanup for stale macvlan routes.
+		if !util.IsNatGwRoutedVethMode(oldPod.Annotations) {
+			klog.Infof("NAT GW pod %s switched to routed-veth mode, enqueuing EIPs to clean up macvlan routes", newPod.Name)
+			c.enqueueEipsForNatGw(natGwName, true)
+		}
+		return
+	}
+
 	// Case 1: Pod moved from this node to another node - enqueue to delete routes
 	if oldNodeName == c.config.NodeName && newNodeName != c.config.NodeName {
 		klog.Infof("NAT GW pod %s moved from this node to %s, enqueuing EIPs to delete routes", newPod.Name, newNodeName)
-		c.enqueueEipsForNatGw(natGwName)
+		c.enqueueEipsForNatGw(natGwName, false)
 		return
 	}
 
@@ -774,7 +813,7 @@ func (c *Controller) handleNatGwPodUpdate(oldPod, newPod *corev1.Pod) {
 	if oldNodeName != c.config.NodeName && newNodeName == c.config.NodeName {
 		if newPod.Status.Phase == corev1.PodRunning {
 			klog.Infof("NAT GW pod %s moved to this node, enqueuing EIPs to add routes", newPod.Name)
-			c.enqueueEipsForNatGw(natGwName)
+			c.enqueueEipsForNatGw(natGwName, false)
 		}
 		return
 	}
@@ -782,7 +821,7 @@ func (c *Controller) handleNatGwPodUpdate(oldPod, newPod *corev1.Pod) {
 	// Case 3: Pod is on this node and phase changed to Running - enqueue to add routes
 	if oldPod.Status.Phase != corev1.PodRunning && newPod.Status.Phase == corev1.PodRunning {
 		klog.Infof("NAT GW pod %s became running on this node, enqueuing EIPs to add routes", newPod.Name)
-		c.enqueueEipsForNatGw(natGwName)
+		c.enqueueEipsForNatGw(natGwName, false)
 		return
 	}
 
@@ -790,7 +829,7 @@ func (c *Controller) handleNatGwPodUpdate(oldPod, newPod *corev1.Pod) {
 	// (e.g., being deleted with DeletionTimestamp set, or terminated) - enqueue to delete routes
 	if oldPod.Status.Phase == corev1.PodRunning && newPod.Status.Phase != corev1.PodRunning {
 		klog.Infof("NAT GW pod %s no longer running on this node (phase: %s), enqueuing EIPs to delete routes", newPod.Name, newPod.Status.Phase)
-		c.enqueueEipsForNatGw(natGwName)
+		c.enqueueEipsForNatGw(natGwName, false)
 	}
 }
 
@@ -810,5 +849,5 @@ func (c *Controller) handleNatGwPodDelete(pod *corev1.Pod) {
 	}
 
 	klog.Infof("NAT GW pod %s deleted from this node, enqueuing EIPs to delete routes", pod.Name)
-	c.enqueueEipsForNatGw(natGwName)
+	c.enqueueEipsForNatGw(natGwName, false)
 }

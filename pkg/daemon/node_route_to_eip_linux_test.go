@@ -544,4 +544,34 @@ func TestRoutedVethIptablesEipSkippedByMacvlanSync(t *testing.T) {
 	assert.Equal(t, 0, c.iptablesEipDeleteQueue.Len())
 	_, deleted := c.deletedEIPs.Load("eip-routed")
 	assert.False(t, deleted)
+
+	// hasNatGwPodOnLocalNode must ignore routed-veth pods and support multi-replica macvlan pods.
+	assert.False(t, c.hasNatGwPodOnLocalNode("gw-routed"))
+	assert.True(t, c.hasNatGwPodOnLocalNode("gw-macvlan"))
+
+	multiReplicaMacvlanPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vpc-nat-gw-gw-macvlan-ha-1",
+			Namespace: "kube-system",
+			Labels: map[string]string{
+				util.VpcNatGatewayLabel:     "true",
+				util.VpcNatGatewayNameLabel: "gw-macvlan-ha",
+			},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1"},
+	}
+	require.NoError(t, podIndexer.Add(multiReplicaMacvlanPod))
+	assert.True(t, c.hasNatGwPodOnLocalNode("gw-macvlan-ha"))
+
+	// Transitioning a pod from macvlan to routed-veth must enqueue cleanup of stale macvlan routes.
+	oldMacvlanPod := macvlanPod.DeepCopy()
+	newRoutedPod := macvlanPod.DeepCopy()
+	newRoutedPod.Annotations = map[string]string{
+		util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+	}
+	c.handleNatGwPodUpdate(oldMacvlanPod, newRoutedPod)
+	require.Equal(t, 1, c.iptablesEipQueue.Len())
+	cleanupItem, _ := c.iptablesEipQueue.Get()
+	c.iptablesEipQueue.Done(cleanupItem)
+	assert.Equal(t, "eip-macvlan", cleanupItem.eipName)
 }
