@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	listerv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -429,4 +430,148 @@ func TestHandleNatGwPodDelete(t *testing.T) {
 
 		assert.Equal(t, 0, c.iptablesEipQueue.Len())
 	})
+
+	t.Run("routed-veth nat gw pod delete is ignored", func(t *testing.T) {
+		c := newController()
+		defer c.iptablesEipQueue.ShutDown()
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: util.GenNatGwPodName(natGwName),
+				Labels: map[string]string{
+					util.VpcNatGatewayLabel:     "true",
+					util.VpcNatGatewayNameLabel: natGwName,
+				},
+				Annotations: map[string]string{
+					util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+				},
+			},
+		}
+		c.handleNatGwPodDelete(pod)
+
+		assert.Equal(t, 0, c.iptablesEipQueue.Len())
+	})
+}
+
+func TestRoutedVethIptablesEipSkippedByMacvlanSync(t *testing.T) {
+	const master = "eth0"
+	macvlanName, err := util.GenMacvlanIfaceName(master)
+	require.NoError(t, err)
+
+	subnetWithMaster := &kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "ext-subnet",
+			Annotations: map[string]string{util.NadMacvlanMasterAnnotation: master},
+		},
+	}
+	routedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vpc-nat-gw-gw-routed-1",
+			Namespace: "kube-system",
+			Labels: map[string]string{
+				util.VpcNatGatewayLabel:     "true",
+				util.VpcNatGatewayNameLabel: "gw-routed",
+			},
+			Annotations: map[string]string{
+				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+			},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1"},
+	}
+	macvlanPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      util.GenNatGwPodName("gw-macvlan"),
+			Namespace: "kube-system",
+			Labels: map[string]string{
+				util.VpcNatGatewayLabel:     "true",
+				util.VpcNatGatewayNameLabel: "gw-macvlan",
+			},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1"},
+	}
+
+	routedEIP := &kubeovnv1.IptablesEIP{
+		ObjectMeta: metav1.ObjectMeta{Name: "eip-routed"},
+		Spec: kubeovnv1.IptablesEIPSpec{
+			V4ip:           "1.1.1.10",
+			ExternalSubnet: "ext-subnet",
+			NatGwDp:        "gw-routed",
+		},
+		Status: kubeovnv1.IptablesEIPStatus{Ready: true},
+	}
+	macvlanEIP := &kubeovnv1.IptablesEIP{
+		ObjectMeta: metav1.ObjectMeta{Name: "eip-macvlan"},
+		Spec: kubeovnv1.IptablesEIPSpec{
+			V4ip:           "1.1.1.11",
+			ExternalSubnet: "ext-subnet",
+			NatGwDp:        "gw-macvlan",
+		},
+		Status: kubeovnv1.IptablesEIPStatus{Ready: true},
+	}
+
+	subnetIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, subnetIndexer.Add(subnetWithMaster))
+	podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, podIndexer.Add(routedPod))
+	require.NoError(t, podIndexer.Add(macvlanPod))
+	eipIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, eipIndexer.Add(routedEIP))
+	require.NoError(t, eipIndexer.Add(macvlanEIP))
+
+	c := &Controller{
+		config:                 &Configuration{NodeName: "node-1", PodNamespace: "kube-system"},
+		subnetsLister:          kubeovnlister.NewSubnetLister(subnetIndexer),
+		podsLister:             listerv1.NewPodLister(podIndexer),
+		iptablesEipsLister:     kubeovnlister.NewIptablesEIPLister(eipIndexer),
+		iptablesEipQueue:       newTypedRateLimitingQueue[eipRouteInfo]("test-routed-skip", nil),
+		iptablesEipDeleteQueue: newTypedRateLimitingQueue[eipRouteInfo]("test-routed-skip-del", nil),
+	}
+	defer c.iptablesEipQueue.ShutDown()
+	defer c.iptablesEipDeleteQueue.ShutDown()
+
+	c.resyncLocalIptablesEipRoutes()
+	require.Equal(t, 1, c.iptablesEipQueue.Len())
+	item, _ := c.iptablesEipQueue.Get()
+	c.iptablesEipQueue.Done(item)
+	assert.Equal(t, "eip-macvlan", item.eipName)
+	assert.Equal(t, macvlanName, item.macvlanName)
+
+	// syncIptablesEipRoute must also no-op for routed-veth even if previously enqueued.
+	err = c.syncIptablesEipRoute(eipRouteInfo{eipName: "eip-routed", v4ip: "1.1.1.10", macvlanName: macvlanName})
+	require.NoError(t, err)
+
+	// Delete events for routed-veth EIPs should neither enqueue macvlan route deletion nor leak deletedEIPs state.
+	c.enqueueDeleteIptablesEip(routedEIP)
+	assert.Equal(t, 0, c.iptablesEipDeleteQueue.Len())
+	_, deleted := c.deletedEIPs.Load("eip-routed")
+	assert.False(t, deleted)
+
+	// hasNatGwPodOnLocalNode must ignore routed-veth pods and support multi-replica macvlan pods.
+	assert.False(t, c.hasNatGwPodOnLocalNode("gw-routed"))
+	assert.True(t, c.hasNatGwPodOnLocalNode("gw-macvlan"))
+
+	multiReplicaMacvlanPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vpc-nat-gw-gw-macvlan-ha-1",
+			Namespace: "kube-system",
+			Labels: map[string]string{
+				util.VpcNatGatewayLabel:     "true",
+				util.VpcNatGatewayNameLabel: "gw-macvlan-ha",
+			},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1"},
+	}
+	require.NoError(t, podIndexer.Add(multiReplicaMacvlanPod))
+	assert.True(t, c.hasNatGwPodOnLocalNode("gw-macvlan-ha"))
+
+	// Transitioning a pod from macvlan to routed-veth must enqueue cleanup of stale macvlan routes.
+	oldMacvlanPod := macvlanPod.DeepCopy()
+	newRoutedPod := macvlanPod.DeepCopy()
+	newRoutedPod.Annotations = map[string]string{
+		util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+	}
+	c.handleNatGwPodUpdate(oldMacvlanPod, newRoutedPod)
+	require.Equal(t, 1, c.iptablesEipQueue.Len())
+	cleanupItem, _ := c.iptablesEipQueue.Get()
+	c.iptablesEipQueue.Done(cleanupItem)
+	assert.Equal(t, "eip-macvlan", cleanupItem.eipName)
 }
