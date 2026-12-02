@@ -1558,21 +1558,8 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 			return nil, err
 		}
 
-		routes = routes[0:0]
 		net1V4Gateway, net1V6Gateway = util.SplitStringIP(net1Subnet.Spec.Gateway)
-		if net1V4Gateway != "" {
-			routes = append(routes, request.Route{Destination: "0.0.0.0/0", Gateway: net1V4Gateway})
-		}
-		if net1V6Gateway != "" {
-			routes = append(routes, request.Route{Destination: "::/0", Gateway: net1V6Gateway})
-		}
-		// TODO:// check NAD if has ipam to disable ipam
-		if !gw.Spec.NoDefaultEIP {
-			if err = setPodRoutesAnnotation(templateAnnotations, net1Subnet.Spec.Provider, routes); err != nil {
-				klog.Error(err)
-				return nil, err
-			}
-		} else if !util.IsOvnProvider(net1Subnet.Spec.Provider) {
+		if gw.Spec.NoDefaultEIP && !util.IsOvnProvider(net1Subnet.Spec.Provider) {
 			// Legacy macvlan attachments without an IPAM delegate need no kube-ovn allocation.
 			templateAnnotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, net1Subnet.Spec.Provider)] = "true"
 		}
