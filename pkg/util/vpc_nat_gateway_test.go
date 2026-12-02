@@ -450,12 +450,11 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 			LanIP:  "10.0.0.10",
 			Annotations: map[string]string{
 				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
-				VpcNatGatewayTransportNetworkAnnotation:       "kube-system/natgw-ptp-wz252",
 			},
 		},
 	}
 
-	result, err := GenNatGwPodAnnotations(gw.Spec.Annotations, &gw, "kube-system", "ext-subnet", OvnProvider, "")
+	result, err := GenNatGwPodAnnotations(gw.Spec.Annotations, &gw, "kube-system", "natgw-ptp-wz252", OvnProvider, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -477,19 +476,6 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 		t.Errorf("got merged networks %s, want %s", merged, wantMerged)
 	}
 
-	gwMissing := v1.VpcNatGateway{
-		ObjectMeta: metav1.ObjectMeta{Name: "gw-missing"},
-		Spec: v1.VpcNatGatewaySpec{
-			Subnet: "vpc-lan",
-			Annotations: map[string]string{
-				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
-			},
-		},
-	}
-	if _, err := GenNatGwPodAnnotations(gwMissing.Spec.Annotations, &gwMissing, "kube-system", "ext-subnet", OvnProvider, ""); err == nil {
-		t.Errorf("expected error when transport network annotation is missing")
-	}
-
 	if _, err := BuildNatGwMultusNetworks("[null]", "", "", ""); err == nil {
 		t.Errorf("expected error for null multus network entry")
 	}
@@ -502,7 +488,6 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 			Name: "gw-multi",
 			Annotations: map[string]string{
 				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
-				VpcNatGatewayTransportNetworkAnnotation:       "kube-system/natgw-ptp-noipam",
 			},
 		},
 		Spec: v1.VpcNatGatewaySpec{

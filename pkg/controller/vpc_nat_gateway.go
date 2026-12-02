@@ -282,7 +282,6 @@ func isVpcNatGwChanged(gw *kubeovnv1.VpcNatGateway) bool {
 func routedVethAnnotationsChanged(oldAnnots, newAnnots map[string]string) bool {
 	for _, key := range []string{
 		util.VpcNatGatewayExternalAttachmentModeAnnotation,
-		util.VpcNatGatewayTransportNetworkAnnotation,
 	} {
 		if oldAnnots[key] != newAnnots[key] {
 			return true

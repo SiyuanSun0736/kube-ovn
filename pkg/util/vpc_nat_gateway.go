@@ -307,10 +307,9 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 		result[k] = v
 	}
 
-	// Inherit routed-veth and multi-replica annotations from gw.Annotations if not already set in gw.Spec.Annotations
+	// Inherit routed-veth annotations from gw.Annotations if not already set in gw.Spec.Annotations
 	for _, key := range []string{
 		VpcNatGatewayExternalAttachmentModeAnnotation,
-		VpcNatGatewayTransportNetworkAnnotation,
 	} {
 		if _, exists := result[key]; !exists && gw.Annotations != nil {
 			if val, ok := gw.Annotations[key]; ok {
@@ -320,12 +319,8 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 	}
 
 	if IsNatGwRoutedVethMode(result) {
-		transportNet := strings.TrimSpace(result[VpcNatGatewayTransportNetworkAnnotation])
-		if transportNet == "" {
-			return nil, fmt.Errorf("nat gateway %s enables %s mode but %s is empty",
-				gw.Name, NatGwExternalAttachmentModeRoutedVeth, VpcNatGatewayTransportNetworkAnnotation)
-		}
-		attachedNetworks, err := BuildNatGwMultusNetworks(transportNet, additionalNetworks, "", "")
+		externalNet := fmt.Sprintf("%s/%s", externalNadNamespace, externalNadName)
+		attachedNetworks, err := BuildNatGwMultusNetworks(externalNet, additionalNetworks, "", "")
 		if err != nil {
 			return nil, err
 		}
