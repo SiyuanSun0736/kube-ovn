@@ -127,13 +127,13 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 			continue
 		}
 
-		hasForeign, err := hasForeignDefaultRoute(cfg.table)
+		hasNonRoutedVeth, err := hasNonRoutedVethDefaultRoute(cfg.table)
 		if err != nil {
 			klog.Errorf("routed-veth: failed to inspect default routes in table %d for subnet %s: %v", cfg.table, cfg.subnetName, err)
 			hadTransientError = true
 			continue
 		}
-		if hasForeign {
+		if hasNonRoutedVeth {
 			klog.Errorf("routed-veth: table %d already has a non-proto-%d default route, skipping subnet %s", cfg.table, routedVethNetlinkProtocol, cfg.subnetName)
 			continue
 		}
@@ -513,7 +513,7 @@ func writeSysctl(path, value string) error {
 	return os.WriteFile(path, []byte(value), 0o600)
 }
 
-func hasForeignDefaultRoute(table int) (bool, error) {
+func hasNonRoutedVethDefaultRoute(table int) (bool, error) {
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{
 		Table: table,
 	}, netlink.RT_FILTER_TABLE)
