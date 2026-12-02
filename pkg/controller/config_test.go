@@ -239,7 +239,7 @@ func TestConfigurationNatGwHAFlags(t *testing.T) {
 	t.Parallel()
 
 	cfg := Configuration{
-		EnableNatGwNet: true,
+		EnableNatGwPtp: true,
 	}
 	require.NoError(t, cfg.validateModeFlags())
 }

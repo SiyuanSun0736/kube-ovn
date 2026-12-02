@@ -104,8 +104,8 @@ type Configuration struct {
 	// EnableGwNftableLanipVip additionally serves every gateway-bound Service through the
 	// gateway's lanIP (nftables only, no routes and no loopback addresses needed).
 	EnableGwNftableLanipVip bool
-	// EnableNatGwNet enables routed-veth external attachment mode by default for VpcNatGateway.
-	EnableNatGwNet              bool
+	// EnableNatGwPtp enables routed-veth external attachment mode by default for VpcNatGateway.
+	EnableNatGwPtp              bool
 	EnableBgpLbVip              bool
 	EnableOVNLBPreferLocal      bool
 	EnableMetrics               bool
@@ -212,7 +212,7 @@ func ParseFlags() (*Configuration, error) {
 		argEnableGwNftableLbSvc        = pflag.Bool("enable-gw-nftable-lb-svc", true, "Enable LoadBalancer Service backed by VPC NAT Gateway nftables share DNAT: the gateway pod serves the Service's EIP identities (its ingress IP), replacing a load-balancer Pod")
 		argEnableGwNftableSvcClusterIP = pflag.Bool("enable-gw-nftable-svc-cluster-ip", true, "Serve Service ClusterIP identities through VPC NAT Gateway nftables share DNAT instead of the OVN switch load balancers")
 		argEnableGwNftableLanipVip     = pflag.Bool("enable-gw-nftable-lanip-vip", true, "Additionally serve every Service bound to a VPC NAT Gateway through the gateway's lanIP (nftables): the lanIP becomes a shared frontend where Services with the same port+protocol merge their backends; needs no routes and combines with every other load balancer mode")
-		argEnableNatGwNet              = pflag.Bool("enable-nat-gw-net", false, "Enable routed-veth external attachment mode by default for VpcNatGateway")
+		argEnableNatGwPtp              = pflag.Bool("enable-nat-gw-ptp", false, "Enable routed-veth external attachment mode by default for VpcNatGateway")
 		argEnableBgpLbVip              = pflag.Bool("enable-bgp-lb-vip", false, "Enable BGP LB EIP mode: allocates a LoadBalancer external IP via a VIP CR (type=bgp_lb_vip) on a non-OVN subnet and announces it through the BGP speaker. No lb-svc Pod is created. Mutually exclusive with --enable-lb-svc")
 		argEnableOVNLBPreferLocal      = pflag.Bool("enable-ovn-lb-prefer-local", false, "Whether to support ovn loadbalancer prefer local")
 		argEnableMetrics               = pflag.Bool("enable-metrics", true, "Whether to support metrics query")
@@ -326,7 +326,7 @@ func ParseFlags() (*Configuration, error) {
 		EnableGwNftableLbSvc:           *argEnableGwNftableLbSvc,
 		EnableGwNftableSvcClusterIP:    *argEnableGwNftableSvcClusterIP,
 		EnableGwNftableLanipVip:        *argEnableGwNftableLanipVip,
-		EnableNatGwNet:                 *argEnableNatGwNet,
+		EnableNatGwPtp:                 *argEnableNatGwPtp,
 		EnableBgpLbVip:                 *argEnableBgpLbVip,
 		EnableOVNLBPreferLocal:         *argEnableOVNLBPreferLocal,
 		EnableMetrics:                  *argEnableMetrics,
