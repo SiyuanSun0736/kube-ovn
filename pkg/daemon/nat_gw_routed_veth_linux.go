@@ -179,15 +179,57 @@ func inspectPodNet1(podNetns string) (peerIfindex int, net1IP net.IP, err error)
 				break
 			}
 		}
-		if net1IP == nil {
-			return fmt.Errorf("no IPv4 transport address found on %s", util.NatGwExternalInterface)
-		}
 		return nil
 	})
 	if err != nil {
 		return 0, nil, err
 	}
 	return peerIfindex, net1IP, nil
+}
+
+// deriveRoutedVethTransportPair deterministically derives a host-unique /30 link-local
+// point-to-point pair from 169.254.192.0/18 based on the host veth ifindex.
+func deriveRoutedVethTransportPair(hostIfindex int) (hostIP, podIP net.IP) {
+	slot := (hostIfindex % 4095) + 1
+	octet3 := byte((192 + (slot >> 6)) & 0xff)
+	octet4 := byte(((slot & 0x3f) << 2) & 0xff)
+	hostIP = net.IPv4(169, 254, octet3, octet4+1).To4()
+	podIP = net.IPv4(169, 254, octet3, octet4+2).To4()
+	return hostIP, podIP
+}
+
+func ensureRoutedVethPointToPoint(podNetns string, hostVeth *netlink.Veth, hostIP, podIP net.IP) error {
+	mask := net.CIDRMask(30, 32)
+	hostAddr := &netlink.Addr{IPNet: &net.IPNet{IP: hostIP, Mask: mask}}
+	if err := netlink.AddrReplace(hostVeth, hostAddr); err != nil {
+		return fmt.Errorf("replace host transport addr %s on %s: %w", hostAddr.String(), hostVeth.Attrs().Name, err)
+	}
+
+	podNS, err := ns.GetNS(podNetns)
+	if err != nil {
+		return fmt.Errorf("open netns %q: %w", podNetns, err)
+	}
+	defer podNS.Close()
+
+	return podNS.Do(func(_ ns.NetNS) error {
+		link, err := netlink.LinkByName(util.NatGwExternalInterface)
+		if err != nil {
+			return fmt.Errorf("find %s in netns %q: %w", util.NatGwExternalInterface, podNetns, err)
+		}
+		podAddr := &netlink.Addr{IPNet: &net.IPNet{IP: podIP, Mask: mask}}
+		if err := netlink.AddrReplace(link, podAddr); err != nil {
+			return fmt.Errorf("replace pod transport addr %s on %s: %w", podAddr.String(), util.NatGwExternalInterface, err)
+		}
+		defaultRoute := &netlink.Route{
+			LinkIndex: link.Attrs().Index,
+			Dst:       &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			Gw:        hostIP,
+		}
+		if err := netlink.RouteReplace(defaultRoute); err != nil {
+			return fmt.Errorf("replace pod default route via %s dev %s: %w", hostIP.String(), util.NatGwExternalInterface, err)
+		}
+		return nil
+	})
 }
 
 func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethWanConfig, vips []string) error {
@@ -216,6 +258,14 @@ func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethW
 	}
 	if hostVeth.Attrs().MasterIndex != 0 {
 		return fmt.Errorf("host peer %s is attached to master index %d, expected unbridged routed-veth", hostVeth.Attrs().Name, hostVeth.Attrs().MasterIndex)
+	}
+
+	hostIP, derivedPodIP := deriveRoutedVethTransportPair(hostVeth.Index)
+	if net1IP == nil || net1IP.Equal(derivedPodIP) {
+		if err := ensureRoutedVethPointToPoint(podNetns, hostVeth, hostIP, derivedPodIP); err != nil {
+			return err
+		}
+		net1IP = derivedPodIP
 	}
 
 	wanLink, err := netlink.LinkByName(wanCfg.device)
