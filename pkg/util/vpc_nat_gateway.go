@@ -275,7 +275,6 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 		VpcNatGatewayWanDeviceAnnotation,
 		VpcNatGatewayWanGatewayAnnotation,
 		VpcNatGatewayWanTableAnnotation,
-		VpcNatGatewayWanRulePriorityAnnotation,
 	} {
 		if _, exists := result[key]; !exists && gw.Annotations != nil {
 			if val, ok := gw.Annotations[key]; ok {

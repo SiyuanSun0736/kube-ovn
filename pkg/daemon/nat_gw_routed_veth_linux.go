@@ -128,19 +128,11 @@ func (c *Controller) resolveRoutedVethWanConfig(pod *corev1.Pod) (*routedVethWan
 	if err != nil || table <= 0 {
 		return nil, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanTableAnnotation, tableStr)
 	}
-	priority := table
-	if prioStr := lookup(util.VpcNatGatewayWanRulePriorityAnnotation); prioStr != "" {
-		priority, err = strconv.Atoi(prioStr)
-		if err != nil || priority <= 0 {
-			return nil, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanRulePriorityAnnotation, prioStr)
-		}
-	}
-
 	return &routedVethWanConfig{
 		device:   device,
 		gateway:  gwIP,
 		table:    table,
-		priority: priority,
+		priority: table,
 	}, nil
 }
 

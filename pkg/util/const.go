@@ -48,7 +48,6 @@ const (
 	VpcNatGatewayWanDeviceAnnotation              = "ovn.kubernetes.io/vpc_nat_gw_wan_device"
 	VpcNatGatewayWanGatewayAnnotation             = "ovn.kubernetes.io/vpc_nat_gw_wan_gateway"
 	VpcNatGatewayWanTableAnnotation               = "ovn.kubernetes.io/vpc_nat_gw_wan_table"
-	VpcNatGatewayWanRulePriorityAnnotation        = "ovn.kubernetes.io/vpc_nat_gw_wan_rule_priority"
 	NatGwExternalInterface                        = "net1"
 	VpcEipsAnnotation                             = "ovn.kubernetes.io/vpc_eips"
 	VpcFloatingIPMd5Annotation                    = "ovn.kubernetes.io/vpc_floating_ips"
