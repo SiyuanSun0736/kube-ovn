@@ -167,7 +167,12 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 
 	err = testNS.Do(func(_ ns.NetNS) error {
 		wanLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "bond0.2000"}}
-		require.NoError(t, netlink.LinkAdd(wanLink))
+		if err := netlink.LinkAdd(wanLink); err != nil {
+			if isNetnsPermissionErr(err) {
+				t.Skipf("skipping isolated netns test without CAP_NET_ADMIN: %v", err)
+			}
+			require.NoError(t, err)
+		}
 		require.NoError(t, netlink.LinkSetUp(wanLink))
 
 		// Manual rule & foreign default route in table 20173 must never be touched.

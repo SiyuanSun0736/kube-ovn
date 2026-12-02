@@ -99,6 +99,16 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 			continue
 		}
 
+		wanLink, err := netlink.LinkByName(cfg.device)
+		if err != nil {
+			var linkNotFound netlink.LinkNotFoundError
+			if !errors.As(err, &linkNotFound) && !isNetlinkNotExist(err) {
+				klog.Errorf("routed-veth: lookup WAN device %s for subnet %s: %v", cfg.device, cfg.subnetName, err)
+				hadTransientError = true
+			}
+			continue
+		}
+
 		if existing, conflict := tableOwners[cfg.table]; conflict {
 			if existing.device != cfg.device || !existing.gateway.Equal(cfg.gateway) {
 				klog.Errorf("routed-veth: subnet %s (device=%s, gw=%s) conflicts with subnet %s (device=%s, gw=%s) on table %d; set %s explicitly",
@@ -109,16 +119,6 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 			}
 		} else {
 			tableOwners[cfg.table] = *cfg
-		}
-
-		wanLink, err := netlink.LinkByName(cfg.device)
-		if err != nil {
-			var linkNotFound netlink.LinkNotFoundError
-			if !errors.As(err, &linkNotFound) && !isNetlinkNotExist(err) {
-				klog.Errorf("routed-veth: lookup WAN device %s for subnet %s: %v", cfg.device, cfg.subnetName, err)
-				hadTransientError = true
-			}
-			continue
 		}
 
 		if err := ensureRoutedVethSysctls("", cfg.device); err != nil {
@@ -644,20 +644,19 @@ func cleanupStaleRoutedVethSubnetState(desiredRules map[routedVethRuleKey]*netli
 		if rt.Table == unix.RT_TABLE_MAIN {
 			continue
 		}
-		if rt.Dst != nil && rt.Dst.String() != "0.0.0.0/0" {
-			continue
-		}
-		gw := ""
-		if rt.Gw != nil {
-			gw = rt.Gw.String()
-		}
-		key := routedVethDefaultRouteKey{
-			table:   rt.Table,
-			ifindex: rt.LinkIndex,
-			gw:      gw,
-		}
-		if _, keep := desiredRoutes[key]; keep {
-			continue
+		if rt.Dst == nil || rt.Dst.String() == "0.0.0.0/0" {
+			gw := ""
+			if rt.Gw != nil {
+				gw = rt.Gw.String()
+			}
+			key := routedVethDefaultRouteKey{
+				table:   rt.Table,
+				ifindex: rt.LinkIndex,
+				gw:      gw,
+			}
+			if _, keep := desiredRoutes[key]; keep {
+				continue
+			}
 		}
 		if err := netlink.RouteDel(&rt); err != nil && !isNetlinkNotExist(err) {
 			klog.Errorf("routed-veth: failed to delete stale default route in table %d proto %d: %v",
