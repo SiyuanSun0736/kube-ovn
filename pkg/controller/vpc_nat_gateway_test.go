@@ -1227,20 +1227,17 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.Equal(t, "2000", annBare[util.VpcNatGatewayWanTableAnnotation])
 	require.Equal(t, int32(1), util.GetNatGwReplicas(bareGw))
 
-	// 2. CR metadata.annotations overrides derived/controller defaults; spec.annotations overrides both.
+	// 2. CR spec.annotations overrides controller/subnet-derived defaults.
 	overrideGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "gw-override",
-			Annotations: map[string]string{
-				util.VpcNatGatewayWanDeviceAnnotation:  "bond0.2001",
-				util.VpcNatGatewayWanGatewayAnnotation: "117.149.249.129",
-			},
 		},
 		Spec: kubeovnv1.VpcNatGatewaySpec{
 			Replicas: 3,
 			Annotations: map[string]string{
-				util.VpcNatGatewayWanDeviceAnnotation: "bond0.2002",
-				util.VpcNatGatewayWanTableAnnotation:  "2002",
+				util.VpcNatGatewayWanDeviceAnnotation:  "bond0.2002",
+				util.VpcNatGatewayWanGatewayAnnotation: "117.149.249.129",
+				util.VpcNatGatewayWanTableAnnotation:   "2002",
 			},
 		},
 	}
@@ -1256,6 +1253,8 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	emptyModeGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "gw-empty-mode",
+		},
+		Spec: kubeovnv1.VpcNatGatewaySpec{
 			Annotations: map[string]string{
 				util.VpcNatGatewayExternalAttachmentModeAnnotation: "",
 			},
@@ -1312,6 +1311,8 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	optInGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "gw-ptp-optin",
+		},
+		Spec: kubeovnv1.VpcNatGatewaySpec{
 			Annotations: map[string]string{
 				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModePtp,
 			},

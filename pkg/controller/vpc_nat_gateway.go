@@ -1456,7 +1456,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	}
 
 	// Generate StatefulSet Pod template annotations.
-	// User-defined annotations (gw.Spec.Annotations) > metadata.annotations > controller defaults;
+	// User-defined annotations (gw.Spec.Annotations) > controller defaults;
 	// system annotations are set on top.
 	effectiveGw := *gw
 	effectiveGw.Spec.Replicas = util.GetNatGwReplicas(gw)
@@ -1735,23 +1735,9 @@ func deriveNatGwWanDevice(defaultInterface string, vlanID int) string {
 }
 
 func (c *Controller) buildNatGwSpecAnnotationsWithDefaults(gw *kubeovnv1.VpcNatGateway) map[string]string {
-	merged := make(map[string]string, len(gw.Spec.Annotations)+6)
+	merged := make(map[string]string, len(gw.Spec.Annotations)+5)
 	for k, v := range gw.Spec.Annotations {
 		merged[k] = v
-	}
-	// Preserve CR metadata.annotations precedence over controller-level and subnet-derived defaults.
-	for _, key := range []string{
-		util.VpcNatGatewayExternalAttachmentModeAnnotation,
-		util.VpcNatGatewayTransportNetworkAnnotation,
-		util.VpcNatGatewayWanDeviceAnnotation,
-		util.VpcNatGatewayWanGatewayAnnotation,
-		util.VpcNatGatewayWanTableAnnotation,
-	} {
-		if _, exists := merged[key]; !exists && gw.Annotations != nil {
-			if val, ok := gw.Annotations[key]; ok {
-				merged[key] = val
-			}
-		}
 	}
 	c.applyNatGwDefaultConfig(gw, merged)
 	return merged
