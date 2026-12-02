@@ -269,18 +269,24 @@ func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethW
 }
 
 func ensureRoutedVethSysctls(hostVethName, wanDevice string) error {
-	if err := writeSysctl("/proc/sys/net/ipv4/ip_forward", "1"); err != nil {
-		return fmt.Errorf("enable ip_forward: %w", err)
+	ipForwardPath := "/proc/sys/net/ipv4/ip_forward"
+	if cur, err := os.ReadFile(ipForwardPath); err != nil {
+		klog.Warningf("routed-veth: failed to read %s: %v", ipForwardPath, err)
+	} else if strings.TrimSpace(string(cur)) != "1" {
+		if err := writeSysctl(ipForwardPath, "1"); err != nil {
+			return fmt.Errorf("enable ip_forward: %w", err)
+		}
 	}
 	for _, dev := range []string{hostVethName, wanDevice} {
 		path := filepath.Join("/proc/sys/net/ipv4/conf", dev, "rp_filter")
 		cur, err := os.ReadFile(path) // #nosec G304 - dev is a validated netlink device name
 		if err != nil {
-			return fmt.Errorf("read %s: %w", path, err)
+			klog.Warningf("routed-veth: failed to read %s: %v", path, err)
+			continue
 		}
 		if strings.TrimSpace(string(cur)) == "1" {
 			if err := writeSysctl(path, "2"); err != nil {
-				return fmt.Errorf("set %s to loose mode (2): %w", path, err)
+				klog.Warningf("routed-veth: cannot set %s from 1 to 2 (read-only /proc/sys?): %v", path, err)
 			}
 		}
 	}

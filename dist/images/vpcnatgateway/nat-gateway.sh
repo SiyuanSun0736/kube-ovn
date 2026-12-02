@@ -48,7 +48,7 @@ fi
 VPC_INTERFACE=${VPC_INTERFACE:-"eth0"}
 EXTERNAL_INTERFACE=${EXTERNAL_INTERFACE:-"net1"}
 EXTERNAL_ATTACHMENT_MODE=${EXTERNAL_ATTACHMENT_MODE:-""}
-ROUTED_VETH_VIP_LABEL="lo:ko-routed-vip"
+ROUTED_VETH_VIP_LABEL="lo:ko-rvip"
 # Debug mode: set to "true" to enable verbose QoS debugging output
 # In production, leave this as "false" to reduce log volume
 QOS_DEBUG=${QOS_DEBUG:-"false"}
