@@ -3,11 +3,14 @@ package daemon
 import (
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -73,6 +76,24 @@ func TestRoutedWANNetns(t *testing.T) {
 		t.Logf("%s: %s", name, p.Annotations[util.RoutedVIPHealthAnnotation])
 	}
 	check("complete", both, true, true)
+	// The fixture puts the Pod-side veth in the sibling -p namespace.
+	peerNS, err := netns.GetFromPath(filepath.Clean(strings.TrimSuffix(ns, "-h") + "-p"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = peerNS.Close() })
+	peerHandle, err := netlink.NewHandleAt(peerNS, unix.NETLINK_ROUTE)
+	require.NoError(t, err)
+	t.Cleanup(peerHandle.Close)
+	const transit = "korva9fee710"
+	peer, err := peerHandle.LinkByName(transit)
+	require.NoError(t, err)
+	host, err := netlink.LinkByName(transit)
+	require.NoError(t, err)
+	require.True(t, ownedRoutedLink(host))
+	require.Equal(t, host.Attrs().Index, peer.Attrs().ParentIndex)
+	require.NoError(t, peerHandle.LinkSetDown(peer))
+	check("Pod peer down, both WANs reachable", both, false, false)
+	require.NoError(t, peerHandle.LinkSetUp(peer))
+	check("Pod peer restored", both, true, true)
 	check("omit one", one, true, false)
 	check("bad JSON", "!", false, false)
 	check("no config", "", false, false)

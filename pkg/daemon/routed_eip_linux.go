@@ -85,7 +85,7 @@ func (c *Controller) reconcileRoutedEIPs() {
 			continue
 		}
 		keep[vip.String()] = true
-		dev, err := ensureRoutedEIP(p, vip)
+		dev, linkUp, err := ensureRoutedEIP(p, vip)
 		if err != nil {
 			klog.Errorf("sync routed EIP %s (%s) for gateway %s/%s: %v", e.Name, vip, ns, p.Name, err)
 			continue
@@ -102,7 +102,7 @@ func (c *Controller) reconcileRoutedEIPs() {
 			}
 			wanRules[rule] = true
 		}
-		if usable {
+		if linkUp && usable {
 			candidates[vip] = p
 		}
 	}
@@ -152,19 +152,25 @@ func (c *Controller) publishRoutedHealth(local map[string]*corev1.Pod, health ma
 	}
 }
 
-func ensureRoutedEIP(p *corev1.Pod, vip netip.Addr) (string, error) {
+func ensureRoutedEIP(p *corev1.Pod, vip netip.Addr) (string, bool, error) {
 	peer, err := util.RoutedGatewayPeer(p)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	prefix := netip.PrefixFrom(peer, 30).Masked()
 	dev := fmt.Sprintf("korv%x", prefix.Addr().As4())
 	link, err := netlink.LinkByName(dev)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !ownedRoutedLink(link) {
-		return "", fmt.Errorf("%s is not a routed CNI link", dev)
+		return "", false, fmt.Errorf("%s is not a routed CNI link", dev)
 	}
-	return dev, netlink.RouteReplace(&netlink.Route{Dst: &net.IPNet{IP: vip.AsSlice(), Mask: net.CIDRMask(32, 32)}, Gw: peer.AsSlice(), LinkIndex: link.Attrs().Index, Protocol: routedEIPProtocol, Table: unix.RT_TABLE_MAIN})
+	// A veth loses carrier when the peer in the Pod goes down. Keep its WAN
+	// selectors desired, but withhold the VIP lease until the pair is up again.
+	attrs := link.Attrs()
+	if attrs.Flags&net.FlagUp == 0 || attrs.RawFlags&unix.IFF_LOWER_UP == 0 {
+		return dev, false, nil
+	}
+	return dev, true, netlink.RouteReplace(&netlink.Route{Dst: &net.IPNet{IP: vip.AsSlice(), Mask: net.CIDRMask(32, 32)}, Gw: peer.AsSlice(), LinkIndex: link.Attrs().Index, Protocol: routedEIPProtocol, Table: unix.RT_TABLE_MAIN})
 }
