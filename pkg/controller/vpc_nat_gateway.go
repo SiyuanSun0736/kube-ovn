@@ -1318,14 +1318,22 @@ func (c *Controller) setNatGwAPIAccess(annotations map[string]string) error {
 	// Extract the name of the provider and its namespace
 	name, namespace := providerSplit[0], providerSplit[1]
 
-	// Craft the name of the NAD for the externalNetwork and the apiNetwork
-	networkAttachments := []string{fmt.Sprintf("%s/%s", namespace, name)}
-	if externalNetworkAttachment, ok := annotations[nadv1.NetworkAttachmentAnnot]; ok {
-		networkAttachments = append([]string{externalNetworkAttachment}, networkAttachments...)
+	existing := strings.TrimSpace(annotations[nadv1.NetworkAttachmentAnnot])
+	if util.IsNatGwRoutedVethMode(annotations) || strings.HasPrefix(existing, "[") || strings.HasPrefix(existing, "{") {
+		merged, err := util.BuildNatGwMultusNetworks("", existing, namespace, name)
+		if err != nil {
+			return fmt.Errorf("failed to merge API network %s/%s into multus networks: %w", namespace, name, err)
+		}
+		annotations[nadv1.NetworkAttachmentAnnot] = merged
+	} else {
+		// Craft the name of the NAD for the externalNetwork and the apiNetwork
+		networkAttachments := []string{fmt.Sprintf("%s/%s", namespace, name)}
+		if existing != "" {
+			networkAttachments = append([]string{existing}, networkAttachments...)
+		}
+		// Attach the NADs to the Pod by adding them to the special annotation
+		annotations[nadv1.NetworkAttachmentAnnot] = strings.Join(networkAttachments, ",")
 	}
-
-	// Attach the NADs to the Pod by adding them to the special annotation
-	annotations[nadv1.NetworkAttachmentAnnot] = strings.Join(networkAttachments, ",")
 
 	// Set the network route to the API, so we can reach it
 	return c.setNatGwAPIRoute(annotations, namespace, name)
@@ -1498,36 +1506,57 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		return nil, err
 	}
 
-	// Set the default routes to the external network
-	net1Subnet, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets))
-	if err != nil {
-		klog.Error(err)
-		return nil, err
-	}
-
-	routes = routes[0:0]
-	net1V4Gateway, net1V6Gateway := util.SplitStringIP(net1Subnet.Spec.Gateway)
-	if net1V4Gateway != "" {
-		routes = append(routes, request.Route{Destination: "0.0.0.0/0", Gateway: net1V4Gateway})
-	}
-	if net1V6Gateway != "" {
-		routes = append(routes, request.Route{Destination: "::/0", Gateway: net1V6Gateway})
-	}
-	// TODO:// check NAD if has ipam to disable ipam
-	if !gw.Spec.NoDefaultEIP {
-		if err = setPodRoutesAnnotation(templateAnnotations, net1Subnet.Spec.Provider, routes); err != nil {
+	isRoutedVeth := util.IsNatGwRoutedVethMode(templateAnnotations)
+	var net1V4Gateway, net1V6Gateway string
+	if !isRoutedVeth {
+		// Set the default routes to the external network
+		net1Subnet, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets))
+		if err != nil {
 			klog.Error(err)
 			return nil, err
 		}
-	} else if !util.IsOvnProvider(net1Subnet.Spec.Provider) {
-		// Legacy macvlan attachments without an IPAM delegate need no kube-ovn allocation.
-		templateAnnotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, net1Subnet.Spec.Provider)] = "true"
+
+		routes = routes[0:0]
+		net1V4Gateway, net1V6Gateway = util.SplitStringIP(net1Subnet.Spec.Gateway)
+		if net1V4Gateway != "" {
+			routes = append(routes, request.Route{Destination: "0.0.0.0/0", Gateway: net1V4Gateway})
+		}
+		if net1V6Gateway != "" {
+			routes = append(routes, request.Route{Destination: "::/0", Gateway: net1V6Gateway})
+		}
+		// TODO:// check NAD if has ipam to disable ipam
+		if !gw.Spec.NoDefaultEIP {
+			if err = setPodRoutesAnnotation(templateAnnotations, net1Subnet.Spec.Provider, routes); err != nil {
+				klog.Error(err)
+				return nil, err
+			}
+		} else if !util.IsOvnProvider(net1Subnet.Spec.Provider) {
+			// Legacy macvlan attachments without an IPAM delegate need no kube-ovn allocation.
+			templateAnnotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, net1Subnet.Spec.Provider)] = "true"
+		}
 	}
 
 	selectors := util.GenNatGwSelectors(gw.Spec.Selector)
 	klog.V(3).Infof("prepare for vpc nat gateway pod, node selector: %v", selectors)
 
 	labels := util.GenNatGwLabels(gw.Name)
+
+	containerEnv := []corev1.EnvVar{
+		{
+			Name:  "GATEWAY_V4",
+			Value: net1V4Gateway,
+		},
+		{
+			Name:  "GATEWAY_V6",
+			Value: net1V6Gateway,
+		},
+	}
+	if isRoutedVeth {
+		containerEnv = append(containerEnv, corev1.EnvVar{
+			Name:  "EXTERNAL_ATTACHMENT_MODE",
+			Value: util.NatGwExternalAttachmentModeRoutedVeth,
+		})
+	}
 
 	sts := &v1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1561,16 +1590,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 								},
 							},
 							ImagePullPolicy: corev1.PullIfNotPresent,
-							Env: []corev1.EnvVar{
-								{
-									Name:  "GATEWAY_V4",
-									Value: net1V4Gateway,
-								},
-								{
-									Name:  "GATEWAY_V6",
-									Value: net1V6Gateway,
-								},
-							},
+							Env:             containerEnv,
 							SecurityContext: &corev1.SecurityContext{
 								Privileged:               ptr.To(true),
 								AllowPrivilegeEscalation: ptr.To(true),

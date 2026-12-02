@@ -257,7 +257,7 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 	}
 
 	// make sure vpc nat gw pod is ready before eip allocation
-	if _, err := c.getNatGwPod(cachedEip.Spec.NatGwDp, c.natEipNamespace(cachedEip)); err != nil {
+	if _, err := c.getNatGwPods(cachedEip.Spec.NatGwDp, c.natEipNamespace(cachedEip), false); err != nil {
 		klog.Error(err)
 		return err
 	}
@@ -619,12 +619,12 @@ func (c *Controller) GetEip(eipName string) (*kubeovnv1.IptablesEIP, error) {
 }
 
 func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
-	gwPod, err := c.getNatGwPod(dp, ns)
+	gwPods, err := c.getNatGwPods(dp, ns, false)
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
-	return c.execNatGwRules(gwPod, natGwEipAdd, []string{addrV4})
+	return c.execNatGwRulesInPods(gwPods, natGwEipAdd, []string{addrV4})
 }
 
 // natGwDataPlaneGone reports whether the gateway has no data plane left to clean up, so an
@@ -670,7 +670,7 @@ func (c *Controller) deleteEipInPod(dp, v4Cidr, ns string) error {
 	if deleted {
 		return nil
 	}
-	gwPod, err := c.getNatGwPod(dp, ns)
+	gwPods, err := c.getNatGwPods(dp, ns, false)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			// Pod is temporarily absent (e.g. being recreated); retry quietly.
@@ -683,7 +683,7 @@ func (c *Controller) deleteEipInPod(dp, v4Cidr, ns string) error {
 	var delRules []string
 	rule := v4Cidr
 	delRules = append(delRules, rule)
-	if err = c.execNatGwRules(gwPod, natGwEipDel, delRules); err != nil {
+	if err = c.execNatGwRulesInPods(gwPods, natGwEipDel, delRules); err != nil {
 		klog.Error(err)
 		return err
 	}
@@ -834,7 +834,7 @@ func (c *Controller) addEipQoSInPod(
 		return nil
 	}
 	var operation string
-	gwPod, err := c.getNatGwPod(dp, ns)
+	gwPods, err := c.getNatGwPods(dp, ns, false)
 	if err != nil {
 		klog.Error(err)
 		return err
@@ -850,7 +850,7 @@ func (c *Controller) addEipQoSInPod(
 		operation = natGwEipEgressQoSAdd
 	}
 
-	return c.execNatGwRules(gwPod, operation, addRules)
+	return c.execNatGwRulesInPods(gwPods, operation, addRules)
 }
 
 func (c *Controller) delEipQoSInPod(dp, v4ip, ns string, direction kubeovnv1.QoSPolicyRuleDirection) error {
@@ -865,7 +865,7 @@ func (c *Controller) delEipQoSInPod(dp, v4ip, ns string, direction kubeovnv1.QoS
 	if deleted {
 		return nil
 	}
-	gwPod, err := c.getNatGwPod(dp, ns)
+	gwPods, err := c.getNatGwPods(dp, ns, false)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			klog.V(4).Infof("nat gw pod %s not found, will retry eip qos cleanup", dp)
@@ -884,7 +884,7 @@ func (c *Controller) delEipQoSInPod(dp, v4ip, ns string, direction kubeovnv1.QoS
 		operation = natGwEipEgressQoSDel
 	}
 
-	return c.execNatGwRules(gwPod, operation, delRules)
+	return c.execNatGwRulesInPods(gwPods, operation, delRules)
 }
 
 func (c *Controller) acquireStaticEip(name, _, nicName, ip, externalSubnet string) (string, string, string, error) {

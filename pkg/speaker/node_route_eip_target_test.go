@@ -416,6 +416,36 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 		require.ErrorContains(t, err, "is not a veth device")
 		require.Zero(t, target)
 	})
+
+	t.Run("routed-veth resolves net1 MAC and host veth by ifalias regardless of external subnet provider", func(t *testing.T) {
+		subnet := &kubeovnv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Name: "public-eip-pool"},
+			Spec:       kubeovnv1.SubnetSpec{Provider: "ovn"},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vpc-nat-gw-pr173-ha-test-1",
+				UID:       "pod-uid-routed",
+				Namespace: "kube-system",
+				Annotations: map[string]string{
+					util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+					nadv1.NetworkStatusAnnot: `[
+						{"name":"kube-system/ovn","interface":"eth0","ips":["10.0.0.10"],"mac":"02:00:00:00:00:10"},
+						{"name":"kube-system/natgw-ptp-wz253","interface":"net1","ips":["169.254.173.6"],"mac":"02:00:00:00:00:53"}
+					]`,
+				},
+			},
+		}
+		target, err := natGwTCRedirectTarget(pod, subnet, nil, func(alias string) (netlink.Link, error) {
+			require.Equal(t, "pod-uid-routed/net1", alias)
+			return &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 38, Alias: alias}}, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, TCRedirectTarget{
+			TargetIfindex: 38,
+			TargetMAC:     net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x53},
+		}, target)
+	})
 }
 
 // TestSyncNodeRouteEIPsDeduplicatesGatewayErrors 验证多个 EIP 共享同一个失败的 NAT 网关时，

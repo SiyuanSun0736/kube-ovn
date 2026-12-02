@@ -440,6 +440,57 @@ func TestGenNatGwPodAnnotations(t *testing.T) {
 	}
 }
 
+func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
+	gw := v1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gw-routed",
+		},
+		Spec: v1.VpcNatGatewaySpec{
+			Subnet: "vpc-lan",
+			LanIP:  "10.0.0.10",
+			Annotations: map[string]string{
+				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
+				VpcNatGatewayTransportNetworkAnnotation:       "kube-system/natgw-ptp-wz252",
+			},
+		},
+	}
+
+	result, err := GenNatGwPodAnnotations(gw.Spec.Annotations, &gw, "kube-system", "ext-subnet", OvnProvider, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defaultRouteAnnot := "ovn.kubernetes.io/default_route"
+	if result[defaultRouteAnnot] != "false" {
+		t.Errorf("expected %s=false, got %q", defaultRouteAnnot, result[defaultRouteAnnot])
+	}
+	wantNets := `[{"interface":"net1","name":"natgw-ptp-wz252","namespace":"kube-system"}]`
+	if result[nadv1.NetworkAttachmentAnnot] != wantNets {
+		t.Errorf("got networks %s, want %s", result[nadv1.NetworkAttachmentAnnot], wantNets)
+	}
+
+	merged, err := BuildNatGwMultusNetworks("", result[nadv1.NetworkAttachmentAnnot], "kube-system", "api-nad")
+	if err != nil {
+		t.Fatalf("BuildNatGwMultusNetworks failed: %v", err)
+	}
+	wantMerged := `[{"interface":"net1","name":"natgw-ptp-wz252","namespace":"kube-system"},{"name":"api-nad","namespace":"kube-system"}]`
+	if merged != wantMerged {
+		t.Errorf("got merged networks %s, want %s", merged, wantMerged)
+	}
+
+	gwMissing := v1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-missing"},
+		Spec: v1.VpcNatGatewaySpec{
+			Subnet: "vpc-lan",
+			Annotations: map[string]string{
+				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
+			},
+		},
+	}
+	if _, err := GenNatGwPodAnnotations(gwMissing.Spec.Annotations, &gwMissing, "kube-system", "ext-subnet", OvnProvider, ""); err == nil {
+		t.Errorf("expected error when transport network annotation is missing")
+	}
+}
+
 func TestGenNatGwBgpSpeakerContainer(t *testing.T) {
 	tests := []struct {
 		name          string
