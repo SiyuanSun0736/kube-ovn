@@ -503,13 +503,13 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 			Annotations: map[string]string{
 				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
 				VpcNatGatewayTransportNetworkAnnotation:       "kube-system/natgw-ptp-noipam",
-				VpcNatGatewayReplicasAnnotation:               "2",
 				VpcNatGatewayLanIPPoolAnnotation:              "10.0.0.10,10.0.0.11",
 			},
 		},
 		Spec: v1.VpcNatGatewaySpec{
-			Subnet: "vpc-lan",
-			LanIP:  "10.0.0.10",
+			Subnet:   "vpc-lan",
+			LanIP:    "10.0.0.10",
+			Replicas: 2,
 		},
 	}
 	multiRes, err := GenNatGwPodAnnotations(nil, &gwMulti, "kube-system", "ext-subnet", OvnProvider, "")

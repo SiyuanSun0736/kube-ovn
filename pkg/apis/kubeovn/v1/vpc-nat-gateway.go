@@ -66,6 +66,10 @@ type VpcNatGatewaySpec struct {
 	Routes []Route `json:"routes"`
 	// Disable default EIP assignment
 	NoDefaultEIP bool `json:"noDefaultEIP"`
+	// Replicas specifies the desired StatefulSet replica count for the NAT gateway (defaults to 1).
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Minimum=1
+	Replicas int32 `json:"replicas,omitempty"`
 	// EnableLanIPAsHairpinSNAT turns on the fallback hairpin SNAT, on by default: traffic this
 	// gateway DNAT'd back towards the VPC then leaves with the gateway lanIP as source, whether
 	// the client dialed from inside the VPC or from the external network. That guarantees the

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"strconv"
 	"strings"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -143,18 +142,11 @@ func IsNatGwRoutedVethMode(annotations map[string]string) bool {
 	return annotations[VpcNatGatewayExternalAttachmentModeAnnotation] == NatGwExternalAttachmentModeRoutedVeth
 }
 
-// GetNatGwReplicas returns the desired StatefulSet replica count from gateway annotations,
-// defaulting to 1 when unset or invalid.
+// GetNatGwReplicas returns the desired StatefulSet replica count from gw.Spec.Replicas,
+// defaulting to 1 when unset or non-positive.
 func GetNatGwReplicas(gw *kubeovnv1.VpcNatGateway) int32 {
-	for _, annots := range []map[string]string{gw.Spec.Annotations, gw.Annotations} {
-		if annots == nil {
-			continue
-		}
-		if raw := strings.TrimSpace(annots[VpcNatGatewayReplicasAnnotation]); raw != "" {
-			if n, err := strconv.ParseInt(raw, 10, 32); err == nil && n > 0 {
-				return int32(n)
-			}
-		}
+	if gw != nil && gw.Spec.Replicas > 0 {
+		return gw.Spec.Replicas
 	}
 	return 1
 }
@@ -300,7 +292,6 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 		VpcNatGatewayWanDeviceAnnotation,
 		VpcNatGatewayWanGatewayAnnotation,
 		VpcNatGatewayWanTableAnnotation,
-		VpcNatGatewayReplicasAnnotation,
 		VpcNatGatewayLanIPPoolAnnotation,
 	} {
 		if _, exists := result[key]; !exists && gw.Annotations != nil {

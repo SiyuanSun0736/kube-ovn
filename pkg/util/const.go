@@ -48,7 +48,6 @@ const (
 	VpcNatGatewayWanDeviceAnnotation              = "ovn.kubernetes.io/vpc_nat_gw_wan_device"
 	VpcNatGatewayWanGatewayAnnotation             = "ovn.kubernetes.io/vpc_nat_gw_wan_gateway"
 	VpcNatGatewayWanTableAnnotation               = "ovn.kubernetes.io/vpc_nat_gw_wan_table"
-	VpcNatGatewayReplicasAnnotation               = "ovn.kubernetes.io/vpc_nat_gw_replicas"
 	VpcNatGatewayLanIPPoolAnnotation              = "ovn.kubernetes.io/vpc_nat_gw_lan_ip_pool"
 	NatGwExternalInterface                        = "net1"
 	VpcEipsAnnotation                             = "ovn.kubernetes.io/vpc_eips"
