@@ -38,6 +38,9 @@ func natGwTCRedirectTarget(pod *corev1.Pod, subnet *kubeovnv1.Subnet, lookup, lo
 	if pod == nil {
 		return TCRedirectTarget{}, errors.New("NAT gateway pod is missing")
 	}
+	if util.IsNatGwRoutedVethMode(pod.Annotations) {
+		return natGwRoutedVethTCRedirectTarget(pod, lookupByAlias)
+	}
 	nadName, nadNamespace, ok := util.GetNadBySubnetProvider(subnet.Spec.Provider)
 	if !ok {
 		return TCRedirectTarget{}, fmt.Errorf("subnet %s provider %q is not a valid NAD format (<name>.<namespace>)", subnet.Name, subnet.Spec.Provider)
@@ -125,6 +128,50 @@ func natGwVethPairTCRedirectTarget(pod *corev1.Pod, provider, networkName string
 	target := TCRedirectTarget{TargetIfindex: veth.Index, TargetMAC: podMAC}
 	if !validTCRedirectTarget(target) {
 		return TCRedirectTarget{}, fmt.Errorf("invalid veth-pair target for pod %s/%s (%s) with alias %q", pod.Namespace, pod.Name, networkName, alias)
+	}
+	return target, nil
+}
+
+// natGwRoutedVethTCRedirectTarget resolves the TC redirect target for a routed-veth NAT
+// gateway pod. It locates the pod's net1 MAC from Multus network-status and the host veth
+// by the Pod-UID-scoped ifalias written by the node agent after host routes are ready.
+func natGwRoutedVethTCRedirectTarget(pod *corev1.Pod, lookupByAlias func(string) (netlink.Link, error)) (TCRedirectTarget, error) {
+	if pod.UID == "" {
+		return TCRedirectTarget{}, fmt.Errorf("pod %s/%s has no UID for routed-veth target", pod.Namespace, pod.Name)
+	}
+
+	statuses, err := nadutils.GetNetworkStatus(pod)
+	if err != nil {
+		return TCRedirectTarget{}, fmt.Errorf("failed to get network status for Pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+
+	var net1MAC string
+	for _, status := range statuses {
+		if status.Interface == util.NatGwExternalInterface {
+			net1MAC = status.Mac
+			break
+		}
+	}
+	if net1MAC == "" {
+		return TCRedirectTarget{}, fmt.Errorf("pod %s/%s has no MAC for interface %s in network-status", pod.Namespace, pod.Name, util.NatGwExternalInterface)
+	}
+	podMAC, err := net.ParseMAC(net1MAC)
+	if err != nil {
+		return TCRedirectTarget{}, fmt.Errorf("invalid MAC %q for pod %s/%s interface %s: %w", net1MAC, pod.Namespace, pod.Name, util.NatGwExternalInterface, err)
+	}
+
+	alias := util.GenNatGwHostVethAlias(string(pod.UID), util.NatGwExternalInterface)
+	link, err := lookupByAlias(alias)
+	if err != nil {
+		return TCRedirectTarget{}, fmt.Errorf("failed to locate host veth by alias %q for pod %s/%s: %w", alias, pod.Namespace, pod.Name, err)
+	}
+	veth, ok := link.(*netlink.Veth)
+	if !ok {
+		return TCRedirectTarget{}, fmt.Errorf("link with alias %q for pod %s/%s is not a veth device", alias, pod.Namespace, pod.Name)
+	}
+	target := TCRedirectTarget{TargetIfindex: veth.Index, TargetMAC: podMAC}
+	if !validTCRedirectTarget(target) {
+		return TCRedirectTarget{}, fmt.Errorf("invalid routed-veth target for pod %s/%s with alias %q", pod.Namespace, pod.Name, alias)
 	}
 	return target, nil
 }

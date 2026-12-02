@@ -47,6 +47,8 @@ fi
 # Default interfaces
 VPC_INTERFACE=${VPC_INTERFACE:-"eth0"}
 EXTERNAL_INTERFACE=${EXTERNAL_INTERFACE:-"net1"}
+EXTERNAL_ATTACHMENT_MODE=${EXTERNAL_ATTACHMENT_MODE:-""}
+ROUTED_VETH_EIP_LABEL="lo:ko-reip"
 # Debug mode: set to "true" to enable verbose QoS debugging output
 # In production, leave this as "false" to reduce log volume
 QOS_DEBUG=${QOS_DEBUG:-"false"}
@@ -227,14 +229,18 @@ function init() {
 
     # Send gratuitous ARP for all the IPs on the external network interface at initialization
     # This is especially useful to update the MAC of the nexthop we announce to the BGP speaker
-    # Only send ARP if there are IP addresses on the external interface (skip in no-IPAM mode)
-    external_ips=$(ip -4 addr show dev $EXTERNAL_INTERFACE | awk '/inet /{print $2}' | cut -d/ -f1)
-    if [ -n "$external_ips" ]; then
-        echo "Sending gratuitous ARP for external IPs on $EXTERNAL_INTERFACE"
-        echo "$external_ips" | xargs -n1 arping -I $EXTERNAL_INTERFACE -c 3 -U
-        echo "Gratuitous ARP completed"
+    # Only send ARP if there are IP addresses on the external interface (skip in no-IPAM or routed-veth mode)
+    if [ "$EXTERNAL_ATTACHMENT_MODE" = "routed-veth" ]; then
+        echo "INFO: routed-veth mode enabled, skipping gratuitous ARP on $EXTERNAL_INTERFACE"
     else
-        echo "INFO: No IP addresses on $EXTERNAL_INTERFACE, skipping gratuitous ARP (no-IPAM mode or waiting for EIP allocation)"
+        external_ips=$(ip -4 addr show dev $EXTERNAL_INTERFACE | awk '/inet /{print $2}' | cut -d/ -f1)
+        if [ -n "$external_ips" ]; then
+            echo "Sending gratuitous ARP for external IPs on $EXTERNAL_INTERFACE"
+            echo "$external_ips" | xargs -n1 arping -I $EXTERNAL_INTERFACE -c 3 -U
+            echo "Gratuitous ARP completed"
+        else
+            echo "INFO: No IP addresses on $EXTERNAL_INTERFACE, skipping gratuitous ARP (no-IPAM mode or waiting for EIP allocation)"
+        fi
     fi
 
     # The controller records this Pod as initialized only after this command succeeds, so the
@@ -291,6 +297,17 @@ function del_vpc_external_route() {
 function add_eip() {
     # make sure inited
     check_inited
+    if [ "$EXTERNAL_ATTACHMENT_MODE" = "routed-veth" ]; then
+        for rule in $@
+        do
+            eip=${rule}
+            eip_without_prefix=(${eip//\// })
+            if ! ip -4 addr show dev lo label "$ROUTED_VETH_EIP_LABEL" | grep -qw "${eip_without_prefix}/32"; then
+                exec_cmd "ip addr add ${eip_without_prefix}/32 dev lo label $ROUTED_VETH_EIP_LABEL"
+            fi
+        done
+        return 0
+    fi
     for rule in $@
     do
         eip=${rule}
@@ -316,6 +333,18 @@ function add_eip() {
 function del_eip() {
     # Deletion is idempotent. A restarted gateway may not have initialized its
     # NAT chains yet, in which case the EIP is already absent.
+    if [ "$EXTERNAL_ATTACHMENT_MODE" = "routed-veth" ]; then
+        for rule in "$@"
+        do
+            arr=(${rule//,/ })
+            eip=${arr[0]}
+            eip_without_prefix=(${eip//\// })
+            if ip -4 addr show dev lo label "$ROUTED_VETH_EIP_LABEL" | grep -qw "${eip_without_prefix}/32"; then
+                exec_cmd "ip addr del ${eip_without_prefix}/32 dev lo label $ROUTED_VETH_EIP_LABEL"
+            fi
+        done
+        return 0
+    fi
     for rule in "$@"
     do
         arr=(${rule//,/ })

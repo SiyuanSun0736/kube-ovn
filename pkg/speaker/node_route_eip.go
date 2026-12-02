@@ -41,6 +41,7 @@ import (
 	"net"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -277,25 +278,48 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 	return errors.Join(errs...)
 }
 
-// hasNatGwPodOnLocalNode checks if the NAT gateway pod for this EIP is running on the local node.
-// NAT gateway pod name follows the pattern: vpc-nat-gw-{natGwDp}-0
-// Returns true only if the pod exists, is Running, and is scheduled on the local node.
+// getLocalNatGwPod returns the Running, non-terminating NAT gateway pod for natGwDp
+// scheduled on the local node, supporting both single-replica (-0) and multi-replica gateways.
+func (c *Controller) getLocalNatGwPod(natGwDp string) (*corev1.Pod, error) {
+	if natGwDp == "" {
+		return nil, errors.New("empty NatGwDp name")
+	}
+	selector := labels.Set{
+		"app":                   util.GenNatGwName(natGwDp),
+		util.VpcNatGatewayLabel: "true",
+	}.AsSelector()
+	pods, err := c.gwPodsLister.Pods(c.config.VpcNatGwNamespace).List(selector)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list NAT GW pods for %s: %w", natGwDp, err)
+	}
+	for _, pod := range pods {
+		if pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
+			return pod, nil
+		}
+	}
+	// Fallback to the legacy -0 pod name lookup for single-replica pods/fixtures without gateway labels.
+	defaultPodName := util.GenNatGwPodName(natGwDp)
+	if pod, getErr := c.gwPodsLister.Pods(c.config.VpcNatGwNamespace).Get(defaultPodName); getErr == nil {
+		if pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
+			return pod, nil
+		}
+	}
+	return nil, apierrors.NewNotFound(corev1.Resource("pod"), defaultPodName)
+}
+
+// hasNatGwPodOnLocalNode checks if a NAT gateway pod for this EIP is running on the local node.
 func (c *Controller) hasNatGwPodOnLocalNode(eip *kubeovnv1.IptablesEIP) bool {
 	if eip.Spec.NatGwDp == "" {
 		klog.Errorf("iptables-eip %s has empty NatGwDp field", eip.Name)
 		return false
 	}
 
-	podName := util.GenNatGwPodName(eip.Spec.NatGwDp)
-	// Use gwPodsLister which watches pods in VpcNatGwNamespace
-	pod, err := c.gwPodsLister.Pods(c.config.VpcNatGwNamespace).Get(podName)
+	pod, err := c.getLocalNatGwPod(eip.Spec.NatGwDp)
 	if err != nil {
-		klog.V(3).Infof("failed to get NAT GW pod %s/%s: %v", c.config.VpcNatGwNamespace, podName, err)
+		klog.V(3).Infof("no active local NAT GW pod for %s on node %s: %v", eip.Spec.NatGwDp, c.config.NodeName, err)
 		return false
 	}
-
-	// Only announce routes for Running pods on local node
-	return pod.Spec.NodeName == c.config.NodeName && isPodRunning(pod)
+	return pod != nil
 }
 
 // resolveEipRedirectTarget 解析当前 EIP 在本地网关 Pod 的重定向直通目标。
@@ -305,12 +329,11 @@ func (c *Controller) hasNatGwPodOnLocalNode(eip *kubeovnv1.IptablesEIP) bool {
 //     指示声明式保留存量 TC BPF 映射，避免流量被瞬时中断
 //   - err: 解析异常错误
 func (c *Controller) resolveEipRedirectTarget(eip *kubeovnv1.IptablesEIP) (*TCRedirectTarget, bool, error) {
-	podName := util.GenNatGwPodName(eip.Spec.NatGwDp)
-	pod, err := c.gwPodsLister.Pods(c.config.VpcNatGwNamespace).Get(podName)
+	pod, err := c.getLocalNatGwPod(eip.Spec.NatGwDp)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			// 非 NotFound 的瞬时缓存或 API 抖动：声明式保留存量映射以防网络中断
-			return nil, true, fmt.Errorf("failed to get NAT GW pod %s: %w", podName, err)
+			return nil, true, fmt.Errorf("failed to get local NAT GW pod for %s: %w", eip.Spec.NatGwDp, err)
 		}
 		// Pod 已不存在，清理对应的 UID 缓存
 		c.gwTargetCacheMu.Lock()
@@ -318,6 +341,7 @@ func (c *Controller) resolveEipRedirectTarget(eip *kubeovnv1.IptablesEIP) (*TCRe
 		c.gwTargetCacheMu.Unlock()
 		return nil, false, err
 	}
+	podName := pod.Name
 
 	// 若 Pod 处于删除中或非 Running 阶段，属于确定性失效：绝不保留旧映射，并清理 UID 缓存
 	if isPodDeleting(pod) || !isPodRunning(pod) {

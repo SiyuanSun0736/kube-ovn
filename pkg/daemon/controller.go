@@ -1056,6 +1056,7 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 		go wait.Until(c.runIptablesEipDeleteWorker, time.Second, stopCh)
 		go wait.Until(c.loopEnsureMacvlanSubInterfaces, 5*time.Second, stopCh)
 	}
+	go wait.Until(c.reconcileNatGwRoutedVeth, 5*time.Second, stopCh)
 	go wait.Until(c.runGateway, 3*time.Second, stopCh)
 	go wait.Until(c.loopEncapIPCheck, 3*time.Second, stopCh)
 	go wait.Until(c.ovnMetricsUpdate, 3*time.Second, stopCh)

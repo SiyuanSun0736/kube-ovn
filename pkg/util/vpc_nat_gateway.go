@@ -1,6 +1,7 @@
 package util
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -136,6 +137,138 @@ func GenNatGwSelectors(selectors []string) map[string]string {
 	return s
 }
 
+// IsNatGwRoutedVethMode reports whether the annotations enable routed-veth external attachment mode.
+func IsNatGwRoutedVethMode(annotations map[string]string) bool {
+	return annotations[VpcNatGatewayExternalAttachmentModeAnnotation] == NatGwExternalAttachmentModeRoutedVeth
+}
+
+// GetNatGwReplicas returns the desired StatefulSet replica count from gw.Spec.Replicas,
+// defaulting to 1 when unset or non-positive.
+func GetNatGwReplicas(gw *kubeovnv1.VpcNatGateway) int32 {
+	if gw != nil && gw.Spec.Replicas > 0 {
+		return gw.Spec.Replicas
+	}
+	return 1
+}
+
+func parseMultusNetworkItem(token, defaultIface string) (map[string]any, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, nil
+	}
+	parts := strings.Split(token, "/")
+	var ns, name string
+	switch len(parts) {
+	case 1:
+		name = strings.TrimSpace(parts[0])
+	case 2:
+		ns = strings.TrimSpace(parts[0])
+		name = strings.TrimSpace(parts[1])
+	default:
+		return nil, fmt.Errorf("invalid multus network reference %q", token)
+	}
+	if name == "" {
+		return nil, fmt.Errorf("empty network name in %q", token)
+	}
+	entry := map[string]any{"name": name}
+	if ns != "" {
+		entry["namespace"] = ns
+	}
+	if defaultIface != "" {
+		entry["interface"] = defaultIface
+	}
+	return entry, nil
+}
+
+// ParseMultusNetworks parses a Multus networks annotation value (JSON array, JSON object,
+// or comma-separated "<namespace>/<name>" entries) into a slice of selection maps.
+func ParseMultusNetworks(raw string) ([]map[string]any, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var items []map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+			return nil, fmt.Errorf("invalid multus networks JSON array: %w", err)
+		}
+		for i, item := range items {
+			if item == nil {
+				return nil, fmt.Errorf("multus network entry at index %d must not be null", i)
+			}
+		}
+		return items, nil
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var item map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &item); err != nil {
+			return nil, fmt.Errorf("invalid multus network JSON object: %w", err)
+		}
+		if item == nil {
+			return nil, errors.New("multus network entry must not be null")
+		}
+		return []map[string]any{item}, nil
+	}
+
+	parts := strings.Split(trimmed, ",")
+	items := make([]map[string]any, 0, len(parts))
+	for _, part := range parts {
+		item, err := parseMultusNetworkItem(part, "")
+		if err != nil {
+			return nil, err
+		}
+		if item != nil {
+			items = append(items, item)
+		}
+	}
+	return items, nil
+}
+
+// BuildNatGwMultusNetworks builds a valid Multus JSON array string combining the transport
+// network (forced to interface "net1" when omitted), optional additional networks, and an
+// optional API access NAD.
+func BuildNatGwMultusNetworks(transportNetwork, additionalNetworks, apiNadNamespace, apiNadName string) (string, error) {
+	var networks []map[string]any
+
+	if strings.TrimSpace(transportNetwork) != "" {
+		items, err := ParseMultusNetworks(transportNetwork)
+		if err != nil {
+			return "", fmt.Errorf("parse transport network %q: %w", transportNetwork, err)
+		}
+		for _, item := range items {
+			if iface, ok := item["interface"].(string); !ok || iface == "" {
+				item["interface"] = NatGwExternalInterface
+			}
+			networks = append(networks, item)
+		}
+	}
+
+	if strings.TrimSpace(additionalNetworks) != "" {
+		items, err := ParseMultusNetworks(additionalNetworks)
+		if err != nil {
+			return "", fmt.Errorf("parse additional networks %q: %w", additionalNetworks, err)
+		}
+		networks = append(networks, items...)
+	}
+
+	if apiNadName != "" {
+		apiEntry := map[string]any{"name": apiNadName}
+		if apiNadNamespace != "" {
+			apiEntry["namespace"] = apiNadNamespace
+		}
+		networks = append(networks, apiEntry)
+	}
+
+	if len(networks) == 0 {
+		return "", nil
+	}
+	buf, err := json.Marshal(networks)
+	if err != nil {
+		return "", fmt.Errorf("marshal multus networks: %w", err)
+	}
+	return string(buf), nil
+}
+
 // GenNatGwPodAnnotations generates StatefulSet Pod template annotations for a NAT gateway.
 // userAnnotations contains user-defined annotations from gw.Spec.Annotations. System annotations
 // are set on top of it, overwriting any conflicts. additionalNetworks is optional, used when
@@ -146,22 +279,57 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 		p = OvnProvider
 	}
 
-	attachedNetworks := fmt.Sprintf("%s/%s", externalNadNamespace, externalNadName)
-	if additionalNetworks != "" {
-		attachedNetworks = additionalNetworks + ", " + attachedNetworks
-	}
-
 	// Create a new map to avoid modifying the input map (which may be from informer cache)
-	result := make(map[string]string, len(userAnnotations)+5)
+	result := make(map[string]string, len(userAnnotations)+8)
 	for k, v := range userAnnotations {
 		result[k] = v
 	}
 
+	// Inherit routed-veth and multi-replica annotations from gw.Annotations if not already set in gw.Spec.Annotations
+	for _, key := range []string{
+		VpcNatGatewayExternalAttachmentModeAnnotation,
+		VpcNatGatewayTransportNetworkAnnotation,
+		VpcNatGatewayWanDeviceAnnotation,
+		VpcNatGatewayWanGatewayAnnotation,
+		VpcNatGatewayWanTableAnnotation,
+	} {
+		if _, exists := result[key]; !exists && gw.Annotations != nil {
+			if val, ok := gw.Annotations[key]; ok {
+				result[key] = val
+			}
+		}
+	}
+
+	if IsNatGwRoutedVethMode(result) {
+		transportNet := strings.TrimSpace(result[VpcNatGatewayTransportNetworkAnnotation])
+		if transportNet == "" {
+			return nil, fmt.Errorf("nat gateway %s enables %s mode but %s is empty",
+				gw.Name, NatGwExternalAttachmentModeRoutedVeth, VpcNatGatewayTransportNetworkAnnotation)
+		}
+		attachedNetworks, err := BuildNatGwMultusNetworks(transportNet, additionalNetworks, "", "")
+		if err != nil {
+			return nil, err
+		}
+		result[nadv1.NetworkAttachmentAnnot] = attachedNetworks
+		result[fmt.Sprintf(DefaultRouteAnnotationTemplate, p)] = "false"
+	} else {
+		attachedNetworks := fmt.Sprintf("%s/%s", externalNadNamespace, externalNadName)
+		if additionalNetworks != "" {
+			attachedNetworks = additionalNetworks + ", " + attachedNetworks
+		}
+		result[nadv1.NetworkAttachmentAnnot] = attachedNetworks
+	}
+
 	// Set system annotations (overwrites any conflicting user annotations)
-	result[nadv1.NetworkAttachmentAnnot] = attachedNetworks
 	result[VpcNatGatewayAnnotation] = gw.Name
 	result[fmt.Sprintf(LogicalSwitchAnnotationTemplate, p)] = gw.Spec.Subnet
-	result[fmt.Sprintf(IPAddressAnnotationTemplate, p)] = gw.Spec.LanIP
+	if GetNatGwReplicas(gw) > 1 {
+		// In multi-replica mode, omit fixed single-IP annotation so each Pod gets an
+		// independent eth0 LAN IP, MAC, and OVN port from subnet IPAM.
+		delete(result, fmt.Sprintf(IPAddressAnnotationTemplate, p))
+	} else {
+		result[fmt.Sprintf(IPAddressAnnotationTemplate, p)] = gw.Spec.LanIP
+	}
 
 	// We're using a custom provider, we need to override the default network of the pod so that the
 	// default VPC/Subnet of the cluster isn't accidentally injected.
