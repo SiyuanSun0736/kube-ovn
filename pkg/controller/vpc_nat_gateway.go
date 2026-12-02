@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1853,6 +1854,10 @@ func (c *Controller) getNatGwPods(name, namespace string, allPods bool) ([]*core
 		time.Sleep(5 * time.Second)
 		return nil, errors.New("no active pod now")
 	}
+
+	sort.Slice(activePods, func(i, j int) bool {
+		return activePods[i].Name < activePods[j].Name
+	})
 
 	return activePods, nil
 }
