@@ -288,7 +288,6 @@ function del_vpc_external_route() {
     # done
 }
 
-# ptp owns net1 and its default route. The EIP label separates public /32s from Service VIPs.
 function routed_eip() {
     local action=$1 rule addr owned
     shift
