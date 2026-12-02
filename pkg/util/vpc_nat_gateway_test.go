@@ -449,7 +449,7 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 			Subnet: "vpc-lan",
 			LanIP:  "10.0.0.10",
 			Annotations: map[string]string{
-				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
+				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModePtp,
 			},
 		},
 	}
@@ -487,7 +487,7 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "gw-multi",
 			Annotations: map[string]string{
-				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
+				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModePtp,
 			},
 		},
 		Spec: v1.VpcNatGatewaySpec{

@@ -309,7 +309,7 @@ func TestNatGwTCRedirectTarget(t *testing.T) {
 				UID:       "pod-uid-routed",
 				Namespace: "kube-system",
 				Annotations: map[string]string{
-					util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+					util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModePtp,
 					nadv1.NetworkStatusAnnot: `[
 						{"name":"kube-system/ovn","interface":"eth0","ips":["10.0.0.10"],"mac":"02:00:00:00:00:10"},
 						{"name":"kube-system/natgw-ptp-wz253","interface":"net1","ips":["169.254.173.6"],"mac":"02:00:00:00:00:53"}

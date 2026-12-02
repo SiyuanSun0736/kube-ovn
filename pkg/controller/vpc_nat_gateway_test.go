@@ -1317,12 +1317,12 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "gw-routed-veth-optin",
 			Annotations: map[string]string{
-				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModePtp,
 			},
 		},
 	}
 	annOptIn := mixedCtrl.buildNatGwSpecAnnotationsWithDefaults(optInGw)
-	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annOptIn[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, util.NatGwExternalAttachmentModePtp, annOptIn[util.VpcNatGatewayExternalAttachmentModeAnnotation])
 	require.Equal(t, "kube-system/default-ptp", annOptIn[util.VpcNatGatewayTransportNetworkAnnotation])
 	require.Equal(t, "bond0.2000", annOptIn[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.65", annOptIn[util.VpcNatGatewayWanGatewayAnnotation])

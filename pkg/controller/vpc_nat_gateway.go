@@ -1599,7 +1599,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	if isRoutedVeth {
 		containerEnv = append(containerEnv, corev1.EnvVar{
 			Name:  "EXTERNAL_ATTACHMENT_MODE",
-			Value: util.NatGwExternalAttachmentModeRoutedVeth,
+			Value: util.NatGwExternalAttachmentModePtp,
 		})
 	}
 
