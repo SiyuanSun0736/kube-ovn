@@ -286,7 +286,6 @@ func routedVethAnnotationsChanged(oldAnnots, newAnnots map[string]string) bool {
 		util.VpcNatGatewayWanDeviceAnnotation,
 		util.VpcNatGatewayWanGatewayAnnotation,
 		util.VpcNatGatewayWanTableAnnotation,
-		util.VpcNatGatewayLanIPPoolAnnotation,
 	} {
 		if oldAnnots[key] != newAnnots[key] {
 			return true

@@ -292,7 +292,6 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 		VpcNatGatewayWanDeviceAnnotation,
 		VpcNatGatewayWanGatewayAnnotation,
 		VpcNatGatewayWanTableAnnotation,
-		VpcNatGatewayLanIPPoolAnnotation,
 	} {
 		if _, exists := result[key]; !exists && gw.Annotations != nil {
 			if val, ok := gw.Annotations[key]; ok {
@@ -325,11 +324,8 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 	result[VpcNatGatewayAnnotation] = gw.Name
 	result[fmt.Sprintf(LogicalSwitchAnnotationTemplate, p)] = gw.Spec.Subnet
 	if GetNatGwReplicas(gw) > 1 {
-		if lanPool := strings.TrimSpace(result[VpcNatGatewayLanIPPoolAnnotation]); lanPool != "" {
-			result[fmt.Sprintf(IPPoolAnnotationTemplate, p)] = lanPool
-		}
 		// In multi-replica mode, omit fixed single-IP annotation so each Pod gets an
-		// independent eth0 LAN IP, MAC, and OVN port from the pool or subnet IPAM.
+		// independent eth0 LAN IP, MAC, and OVN port from subnet IPAM.
 		delete(result, fmt.Sprintf(IPAddressAnnotationTemplate, p))
 	} else {
 		result[fmt.Sprintf(IPAddressAnnotationTemplate, p)] = gw.Spec.LanIP

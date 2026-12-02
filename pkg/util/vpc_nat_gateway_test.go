@@ -503,7 +503,6 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 			Annotations: map[string]string{
 				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
 				VpcNatGatewayTransportNetworkAnnotation:       "kube-system/natgw-ptp-noipam",
-				VpcNatGatewayLanIPPoolAnnotation:              "10.0.0.10,10.0.0.11",
 			},
 		},
 		Spec: v1.VpcNatGatewaySpec{
