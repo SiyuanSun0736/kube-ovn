@@ -4,8 +4,10 @@ import (
 	"errors"
 	"testing"
 
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -1175,26 +1177,83 @@ func TestCleanRateAndBurstLimit(t *testing.T) {
 }
 
 func TestGenNatGwStatefulSetEnableNatGwPtp(t *testing.T) {
+	const (
+		ptpNadConfig     = `{"cniVersion":"0.3.1","type":"ptp"}`
+		macvlanNadConfig = `{"cniVersion":"0.3.1","type":"macvlan","master":"bond0.2001"}`
+	)
+
+	existingMacvlanSts := &appsv1.StatefulSet{
+		Spec: appsv1.StatefulSetSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{},
+				},
+			},
+		},
+	}
+	existingRoutedVethSts := &appsv1.StatefulSet{
+		Spec: appsv1.StatefulSetSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+					},
+				},
+			},
+		},
+	}
+
 	tests := []struct {
 		name             string
 		enableNatGwPtp   bool
+		nadConfig        string
+		oldSts           *appsv1.StatefulSet
 		metaAnnotations  map[string]string
 		specAnnotations  map[string]string
 		replicas         int32
 		wantRoutedVeth   bool
 		wantReplicas     int32
 		wantModeAnnotVal string
+		wantErrContains  string
 	}{
 		{
 			name:             "disabled_flag_defaults_to_macvlan_and_replica_1",
 			enableNatGwPtp:   false,
+			nadConfig:        ptpNadConfig,
 			wantRoutedVeth:   false,
 			wantReplicas:     1,
 			wantModeAnnotVal: "",
 		},
 		{
-			name:             "enabled_flag_defaults_to_routed_veth_and_replica_1",
+			name:             "enabled_flag_with_ptp_nad_defaults_to_routed_veth_and_replica_1",
 			enableNatGwPtp:   true,
+			nadConfig:        ptpNadConfig,
+			wantRoutedVeth:   true,
+			wantReplicas:     1,
+			wantModeAnnotVal: util.NatGwExternalAttachmentModeRoutedVeth,
+		},
+		{
+			name:             "enabled_flag_with_macvlan_nad_does_not_override",
+			enableNatGwPtp:   true,
+			nadConfig:        macvlanNadConfig,
+			wantRoutedVeth:   false,
+			wantReplicas:     1,
+			wantModeAnnotVal: "",
+		},
+		{
+			name:             "enabled_flag_does_not_modify_existing_macvlan_sts",
+			enableNatGwPtp:   true,
+			nadConfig:        ptpNadConfig,
+			oldSts:           existingMacvlanSts,
+			wantRoutedVeth:   false,
+			wantReplicas:     1,
+			wantModeAnnotVal: "",
+		},
+		{
+			name:             "enabled_flag_preserves_existing_routed_veth_sts",
+			enableNatGwPtp:   true,
+			nadConfig:        ptpNadConfig,
+			oldSts:           existingRoutedVethSts,
 			wantRoutedVeth:   true,
 			wantReplicas:     1,
 			wantModeAnnotVal: util.NatGwExternalAttachmentModeRoutedVeth,
@@ -1202,22 +1261,23 @@ func TestGenNatGwStatefulSetEnableNatGwPtp(t *testing.T) {
 		{
 			name:             "enabled_flag_respects_explicit_spec_annotation",
 			enableNatGwPtp:   true,
+			nadConfig:        ptpNadConfig,
 			specAnnotations:  map[string]string{util.VpcNatGatewayExternalAttachmentModeAnnotation: "macvlan"},
 			wantRoutedVeth:   false,
 			wantReplicas:     1,
 			wantModeAnnotVal: "macvlan",
 		},
 		{
-			name:             "enabled_flag_defaults_when_only_meta_annotation_set",
-			enableNatGwPtp:   true,
-			metaAnnotations:  map[string]string{util.VpcNatGatewayExternalAttachmentModeAnnotation: "macvlan"},
-			wantRoutedVeth:   true,
-			wantReplicas:     1,
-			wantModeAnnotVal: util.NatGwExternalAttachmentModeRoutedVeth,
+			name:            "explicit_routed_veth_with_macvlan_nad_returns_error",
+			enableNatGwPtp:  false,
+			nadConfig:       macvlanNadConfig,
+			specAnnotations: map[string]string{util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth},
+			wantErrContains: `to use CNI type "ptp", got "macvlan"`,
 		},
 		{
 			name:             "enabled_flag_with_explicit_replicas",
 			enableNatGwPtp:   true,
+			nadConfig:        ptpNadConfig,
 			replicas:         2,
 			wantRoutedVeth:   true,
 			wantReplicas:     2,
@@ -1243,6 +1303,10 @@ func TestGenNatGwStatefulSetEnableNatGwPtp(t *testing.T) {
 					Gateway:   "192.168.1.1",
 				},
 			}
+			nad := &nadv1.NetworkAttachmentDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: "wan", Namespace: "default"},
+				Spec:       nadv1.NetworkAttachmentDefinitionSpec{Config: tc.nadConfig},
+			}
 			gw := &kubeovnv1.VpcNatGateway{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:        "gw",
@@ -1259,14 +1323,19 @@ func TestGenNatGwStatefulSetEnableNatGwPtp(t *testing.T) {
 			}
 
 			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
-				Subnets: []*kubeovnv1.Subnet{lan, wan},
+				Subnets:            []*kubeovnv1.Subnet{lan, wan},
+				NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad},
 			})
 			require.NoError(t, err)
 
 			c := fc.fakeController
 			c.config.EnableNatGwPtp = tc.enableNatGwPtp
 
-			sts, err := c.genNatGwStatefulSet(gw, nil, 0)
+			sts, err := c.genNatGwStatefulSet(gw, tc.oldSts, 0)
+			if tc.wantErrContains != "" {
+				require.ErrorContains(t, err, tc.wantErrContains)
+				return
+			}
 			require.NoError(t, err)
 			require.NotNil(t, sts.Spec.Replicas)
 			require.Equal(t, tc.wantReplicas, *sts.Spec.Replicas)
