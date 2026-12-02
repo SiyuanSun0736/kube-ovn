@@ -104,11 +104,9 @@ type Configuration struct {
 	// EnableGwNftableLanipVip additionally serves every gateway-bound Service through the
 	// gateway's lanIP (nftables only, no routes and no loopback addresses needed).
 	EnableGwNftableLanipVip bool
-	// EnableNatGwHA enables high-availability defaults for VpcNatGateway (defaults to
-	// routed-veth external attachment and 2 replicas unless explicitly overridden on the CR).
-	EnableNatGwHA bool
 	// NatGwTransportNetwork sets the default transport NetworkAttachmentDefinition
-	// (namespace/name) for routed-veth VpcNatGateway when not explicitly annotated on the CR.
+	// (namespace/name) for ptp VpcNatGateway; when set, VpcNatGateway CRs without an
+	// explicit external attachment mode default to ptp.
 	NatGwTransportNetwork       string
 	EnableBgpLbVip              bool
 	EnableOVNLBPreferLocal      bool
@@ -216,8 +214,7 @@ func ParseFlags() (*Configuration, error) {
 		argEnableGwNftableLbSvc        = pflag.Bool("enable-gw-nftable-lb-svc", true, "Enable LoadBalancer Service backed by VPC NAT Gateway nftables share DNAT: the gateway pod serves the Service's EIP identities (its ingress IP), replacing a load-balancer Pod")
 		argEnableGwNftableSvcClusterIP = pflag.Bool("enable-gw-nftable-svc-cluster-ip", true, "Serve Service ClusterIP identities through VPC NAT Gateway nftables share DNAT instead of the OVN switch load balancers")
 		argEnableGwNftableLanipVip     = pflag.Bool("enable-gw-nftable-lanip-vip", true, "Additionally serve every Service bound to a VPC NAT Gateway through the gateway's lanIP (nftables): the lanIP becomes a shared frontend where Services with the same port+protocol merge their backends; needs no routes and combines with every other load balancer mode")
-		argEnableNatGwHA               = pflag.Bool("enable-nat-gw-ha", false, "Enable high-availability defaults for VpcNatGateway (routed-veth external attachment and 2 replicas when not explicitly overridden on the CR)")
-		argNatGwTransportNetwork       = pflag.String("nat-gw-transport-network", "", "Default transport NetworkAttachmentDefinition (namespace/name) for routed-veth VpcNatGateway when not explicitly annotated")
+		argNatGwTransportNetwork       = pflag.String("nat-gw-transport-network", "", "Default transport NetworkAttachmentDefinition (namespace/name) for ptp VpcNatGateway; when set, VpcNatGateway CRs without an explicit external attachment mode default to ptp")
 		argEnableBgpLbVip              = pflag.Bool("enable-bgp-lb-vip", false, "Enable BGP LB EIP mode: allocates a LoadBalancer external IP via a VIP CR (type=bgp_lb_vip) on a non-OVN subnet and announces it through the BGP speaker. No lb-svc Pod is created. Mutually exclusive with --enable-lb-svc")
 		argEnableOVNLBPreferLocal      = pflag.Bool("enable-ovn-lb-prefer-local", false, "Whether to support ovn loadbalancer prefer local")
 		argEnableMetrics               = pflag.Bool("enable-metrics", true, "Whether to support metrics query")
@@ -331,7 +328,6 @@ func ParseFlags() (*Configuration, error) {
 		EnableGwNftableLbSvc:           *argEnableGwNftableLbSvc,
 		EnableGwNftableSvcClusterIP:    *argEnableGwNftableSvcClusterIP,
 		EnableGwNftableLanipVip:        *argEnableGwNftableLanipVip,
-		EnableNatGwHA:                  *argEnableNatGwHA,
 		NatGwTransportNetwork:          *argNatGwTransportNetwork,
 		EnableBgpLbVip:                 *argEnableBgpLbVip,
 		EnableOVNLBPreferLocal:         *argEnableOVNLBPreferLocal,

@@ -1208,7 +1208,6 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 
 	ctrl := &Controller{
 		config: &Configuration{
-			EnableNatGwHA:         true,
 			NatGwTransportNetwork: "kube-system/default-ptp",
 		},
 		subnetsLister:          subnetInformer.Lister(),
@@ -1216,7 +1215,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		providerNetworksLister: pnInformer.Lister(),
 	}
 
-	// 1. Bare CR inherits HA defaults (routed-veth + 2 replicas) and derives WAN config from external Subnet/Vlan/ProviderNetwork.
+	// 1. Bare CR inherits ptp defaults when NatGwTransportNetwork is configured and derives WAN config from external Subnet/Vlan/ProviderNetwork.
 	bareGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: "gw-bare"},
 	}
@@ -1226,7 +1225,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.Equal(t, "bond0.2000", annBare[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.65", annBare[util.VpcNatGatewayWanGatewayAnnotation])
 	require.Equal(t, "2000", annBare[util.VpcNatGatewayWanTableAnnotation])
-	require.Equal(t, int32(2), ctrl.resolveNatGwReplicas(bareGw))
+	require.Equal(t, int32(1), util.GetNatGwReplicas(bareGw))
 
 	// 2. CR metadata.annotations overrides derived/controller defaults; spec.annotations overrides both.
 	overrideGw := &kubeovnv1.VpcNatGateway{
@@ -1251,7 +1250,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.Equal(t, "bond0.2002", annOverride[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.129", annOverride[util.VpcNatGatewayWanGatewayAnnotation])
 	require.Equal(t, "2002", annOverride[util.VpcNatGatewayWanTableAnnotation])
-	require.Equal(t, int32(3), ctrl.resolveNatGwReplicas(overrideGw))
+	require.Equal(t, int32(3), util.GetNatGwReplicas(overrideGw))
 
 	// 3. Explicit empty annotation values suppress controller and subnet-derived defaults (including legacy opt-out).
 	emptyModeGw := &kubeovnv1.VpcNatGateway{
@@ -1291,13 +1290,10 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.True(t, hasTable)
 	require.Empty(t, valTable)
 
-	// 4. In a mixed cluster (HA disabled globally), transport/subnet-derived WAN defaults only apply
-	// to gateways that explicitly enable routed-veth.
+	// 4. When NatGwTransportNetwork is unset, subnet-derived WAN defaults only apply
+	// to gateways that explicitly enable ptp.
 	mixedCtrl := &Controller{
-		config: &Configuration{
-			EnableNatGwHA:         false,
-			NatGwTransportNetwork: "kube-system/default-ptp",
-		},
+		config:                 &Configuration{},
 		subnetsLister:          subnetInformer.Lister(),
 		vlansLister:            vlanInformer.Lister(),
 		providerNetworksLister: pnInformer.Lister(),
@@ -1311,11 +1307,11 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.NotContains(t, annLegacy, util.VpcNatGatewayWanDeviceAnnotation)
 	require.NotContains(t, annLegacy, util.VpcNatGatewayWanGatewayAnnotation)
 	require.NotContains(t, annLegacy, util.VpcNatGatewayWanTableAnnotation)
-	require.Equal(t, int32(1), mixedCtrl.resolveNatGwReplicas(legacyGw))
+	require.Equal(t, int32(1), util.GetNatGwReplicas(legacyGw))
 
 	optInGw := &kubeovnv1.VpcNatGateway{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "gw-routed-veth-optin",
+			Name: "gw-ptp-optin",
 			Annotations: map[string]string{
 				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModePtp,
 			},
@@ -1323,11 +1319,11 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	}
 	annOptIn := mixedCtrl.buildNatGwSpecAnnotationsWithDefaults(optInGw)
 	require.Equal(t, util.NatGwExternalAttachmentModePtp, annOptIn[util.VpcNatGatewayExternalAttachmentModeAnnotation])
-	require.Equal(t, "kube-system/default-ptp", annOptIn[util.VpcNatGatewayTransportNetworkAnnotation])
+	require.NotContains(t, annOptIn, util.VpcNatGatewayTransportNetworkAnnotation)
 	require.Equal(t, "bond0.2000", annOptIn[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.65", annOptIn[util.VpcNatGatewayWanGatewayAnnotation])
 	require.Equal(t, "2000", annOptIn[util.VpcNatGatewayWanTableAnnotation])
-	require.Equal(t, int32(1), mixedCtrl.resolveNatGwReplicas(optInGw))
+	require.Equal(t, int32(1), util.GetNatGwReplicas(optInGw))
 }
 
 func TestDeriveNatGwWanDevice(t *testing.T) {

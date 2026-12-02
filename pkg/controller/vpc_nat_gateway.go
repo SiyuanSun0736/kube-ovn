@@ -1459,7 +1459,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	// User-defined annotations (gw.Spec.Annotations) > metadata.annotations > controller defaults;
 	// system annotations are set on top.
 	effectiveGw := *gw
-	effectiveGw.Spec.Replicas = c.resolveNatGwReplicas(gw)
+	effectiveGw.Spec.Replicas = util.GetNatGwReplicas(gw)
 	effectiveSpecAnnotations := c.buildNatGwSpecAnnotationsWithDefaults(gw)
 	templateAnnotations, err := util.GenNatGwPodAnnotations(effectiveSpecAnnotations, &effectiveGw, externalNadNamespace, externalNadName, eth0SubnetProvider, additionalNetworks)
 	if err != nil {
@@ -1610,7 +1610,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 			Labels:    labels,
 		},
 		Spec: v1.StatefulSetSpec{
-			Replicas: ptr.To(c.resolveNatGwReplicas(gw)),
+			Replicas: ptr.To(util.GetNatGwReplicas(gw)),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: labels,
 			},
@@ -1711,8 +1711,6 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	return sts, nil
 }
 
-const natGwHAReplicas int32 = 2
-
 func setAnnotationIfMissing(annotations map[string]string, key, val string) {
 	if annotations == nil || val == "" {
 		return
@@ -1763,7 +1761,7 @@ func (c *Controller) applyNatGwDefaultConfig(gw *kubeovnv1.VpcNatGateway, annota
 	if annotations == nil {
 		return
 	}
-	if c.config != nil && c.config.EnableNatGwHA {
+	if c.config != nil && strings.TrimSpace(c.config.NatGwTransportNetwork) != "" {
 		setAnnotationIfMissing(annotations, util.VpcNatGatewayExternalAttachmentModeAnnotation, util.NatGwExternalAttachmentModePtp)
 	}
 	// Restrict transport and WAN defaults to routed-veth gateways so legacy gateways
@@ -1819,13 +1817,6 @@ func (c *Controller) applyNatGwSubnetWanDefaults(gw *kubeovnv1.VpcNatGateway, an
 		return
 	}
 	setAnnotationIfMissing(annotations, util.VpcNatGatewayWanDeviceAnnotation, deriveNatGwWanDevice(pn.Spec.DefaultInterface, vlan.Spec.ID))
-}
-
-func (c *Controller) resolveNatGwReplicas(gw *kubeovnv1.VpcNatGateway) int32 {
-	if gw.Spec.Replicas == 0 && c.config != nil && c.config.EnableNatGwHA {
-		return natGwHAReplicas
-	}
-	return util.GetNatGwReplicas(gw)
 }
 
 // getExternalSubnetNad returns the namespace and name of the NetworkAttachmentDefinition associated with

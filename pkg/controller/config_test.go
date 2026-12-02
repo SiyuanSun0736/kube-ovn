@@ -239,7 +239,6 @@ func TestConfigurationNatGwHAFlags(t *testing.T) {
 	t.Parallel()
 
 	cfg := Configuration{
-		EnableNatGwHA:         true,
 		NatGwTransportNetwork: "kube-system/natgw-ptp",
 	}
 	require.NoError(t, cfg.validateModeFlags())
