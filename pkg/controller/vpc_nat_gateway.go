@@ -1764,7 +1764,7 @@ func (c *Controller) applyNatGwDefaultConfig(gw *kubeovnv1.VpcNatGateway, annota
 		return
 	}
 	if c.config != nil && c.config.EnableNatGwHA {
-		setAnnotationIfMissing(annotations, util.VpcNatGatewayExternalAttachmentModeAnnotation, util.NatGwExternalAttachmentModeRoutedVeth)
+		setAnnotationIfMissing(annotations, util.VpcNatGatewayExternalAttachmentModeAnnotation, util.NatGwExternalAttachmentModePtp)
 	}
 	// Restrict transport and WAN defaults to routed-veth gateways so legacy gateways
 	// in mixed clusters do not receive unrelated annotations that trigger Pod recreation.

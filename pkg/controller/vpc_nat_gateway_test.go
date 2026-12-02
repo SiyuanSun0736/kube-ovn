@@ -1221,7 +1221,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "gw-bare"},
 	}
 	annBare := ctrl.buildNatGwSpecAnnotationsWithDefaults(bareGw)
-	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annBare[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, util.NatGwExternalAttachmentModePtp, annBare[util.VpcNatGatewayExternalAttachmentModeAnnotation])
 	require.Equal(t, "kube-system/default-ptp", annBare[util.VpcNatGatewayTransportNetworkAnnotation])
 	require.Equal(t, "bond0.2000", annBare[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.65", annBare[util.VpcNatGatewayWanGatewayAnnotation])
@@ -1246,7 +1246,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		},
 	}
 	annOverride := ctrl.buildNatGwSpecAnnotationsWithDefaults(overrideGw)
-	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annOverride[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, util.NatGwExternalAttachmentModePtp, annOverride[util.VpcNatGatewayExternalAttachmentModeAnnotation])
 	require.Equal(t, "kube-system/default-ptp", annOverride[util.VpcNatGatewayTransportNetworkAnnotation])
 	require.Equal(t, "bond0.2002", annOverride[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.129", annOverride[util.VpcNatGatewayWanGatewayAnnotation])
@@ -1281,7 +1281,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		},
 	}
 	annEmptyWan := ctrl.buildNatGwSpecAnnotationsWithDefaults(emptyWanGw)
-	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annEmptyWan[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, util.NatGwExternalAttachmentModePtp, annEmptyWan[util.VpcNatGatewayExternalAttachmentModeAnnotation])
 	require.Equal(t, "kube-system/default-ptp", annEmptyWan[util.VpcNatGatewayTransportNetworkAnnotation])
 	valDev, hasDev := annEmptyWan[util.VpcNatGatewayWanDeviceAnnotation]
 	require.True(t, hasDev)
