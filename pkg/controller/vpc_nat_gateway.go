@@ -1737,22 +1737,27 @@ func (c *Controller) applyNatGwDefaultConfig(annotations map[string]string) {
 	if c.config == nil || annotations == nil {
 		return
 	}
-	defaults := []struct {
-		key string
-		val string
-	}{
-		{util.VpcNatGatewayExternalAttachmentModeAnnotation, c.config.NatGwExternalAttachmentMode},
-		{util.VpcNatGatewayTransportNetworkAnnotation, c.config.NatGwTransportNetwork},
-		{util.VpcNatGatewayWanDeviceAnnotation, c.config.NatGwWanDevice},
-		{util.VpcNatGatewayWanGatewayAnnotation, c.config.NatGwWanGateway},
-	}
-	for _, d := range defaults {
-		if d.val != "" && annotations[d.key] == "" {
-			annotations[d.key] = d.val
+	setDefaultIfMissing := func(key, val string) {
+		if val == "" {
+			return
+		}
+		if _, exists := annotations[key]; !exists {
+			annotations[key] = val
 		}
 	}
-	if c.config.NatGwWanTable > 0 && annotations[util.VpcNatGatewayWanTableAnnotation] == "" {
-		annotations[util.VpcNatGatewayWanTableAnnotation] = strconv.Itoa(c.config.NatGwWanTable)
+
+	setDefaultIfMissing(util.VpcNatGatewayExternalAttachmentModeAnnotation, c.config.NatGwExternalAttachmentMode)
+	// Restrict transport and WAN defaults to routed-veth gateways so legacy gateways
+	// in mixed clusters do not receive unrelated annotations that trigger Pod recreation.
+	if !util.IsNatGwRoutedVethMode(annotations) {
+		return
+	}
+
+	setDefaultIfMissing(util.VpcNatGatewayTransportNetworkAnnotation, c.config.NatGwTransportNetwork)
+	setDefaultIfMissing(util.VpcNatGatewayWanDeviceAnnotation, c.config.NatGwWanDevice)
+	setDefaultIfMissing(util.VpcNatGatewayWanGatewayAnnotation, c.config.NatGwWanGateway)
+	if c.config.NatGwWanTable > 0 {
+		setDefaultIfMissing(util.VpcNatGatewayWanTableAnnotation, strconv.Itoa(c.config.NatGwWanTable))
 	}
 }
 

@@ -1224,4 +1224,77 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 	require.Equal(t, "117.149.249.129", annOverride[util.VpcNatGatewayWanGatewayAnnotation])
 	require.Equal(t, "2002", annOverride[util.VpcNatGatewayWanTableAnnotation])
 	require.Equal(t, int32(3), ctrl.resolveNatGwReplicas(overrideGw))
+
+	// 3. Explicit empty annotation values suppress controller defaults (including legacy opt-out).
+	emptyModeGw := &kubeovnv1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gw-empty-mode",
+			Annotations: map[string]string{
+				util.VpcNatGatewayExternalAttachmentModeAnnotation: "",
+			},
+		},
+	}
+	annEmptyMode := ctrl.buildNatGwSpecAnnotationsWithDefaults(emptyModeGw)
+	valMode, hasMode := annEmptyMode[util.VpcNatGatewayExternalAttachmentModeAnnotation]
+	require.True(t, hasMode)
+	require.Empty(t, valMode)
+	require.NotContains(t, annEmptyMode, util.VpcNatGatewayTransportNetworkAnnotation)
+	require.NotContains(t, annEmptyMode, util.VpcNatGatewayWanDeviceAnnotation)
+	require.NotContains(t, annEmptyMode, util.VpcNatGatewayWanGatewayAnnotation)
+	require.NotContains(t, annEmptyMode, util.VpcNatGatewayWanTableAnnotation)
+
+	emptyWanGw := &kubeovnv1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-empty-wan"},
+		Spec: kubeovnv1.VpcNatGatewaySpec{
+			Annotations: map[string]string{
+				util.VpcNatGatewayWanDeviceAnnotation: "",
+				util.VpcNatGatewayWanTableAnnotation:  "",
+			},
+		},
+	}
+	annEmptyWan := ctrl.buildNatGwSpecAnnotationsWithDefaults(emptyWanGw)
+	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annEmptyWan[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, "kube-system/default-ptp", annEmptyWan[util.VpcNatGatewayTransportNetworkAnnotation])
+	valDev, hasDev := annEmptyWan[util.VpcNatGatewayWanDeviceAnnotation]
+	require.True(t, hasDev)
+	require.Empty(t, valDev)
+	require.Equal(t, "117.149.249.65", annEmptyWan[util.VpcNatGatewayWanGatewayAnnotation])
+	valTable, hasTable := annEmptyWan[util.VpcNatGatewayWanTableAnnotation]
+	require.True(t, hasTable)
+	require.Empty(t, valTable)
+
+	// 4. In a mixed cluster (no global attachment mode default), transport/WAN defaults only apply
+	// to gateways that explicitly enable routed-veth.
+	mixedCtrl := &Controller{
+		config: &Configuration{
+			NatGwTransportNetwork: "kube-system/default-ptp",
+			NatGwWanDevice:        "bond0.2000",
+			NatGwWanGateway:       "117.149.249.65",
+			NatGwWanTable:         2000,
+		},
+	}
+	legacyGw := &kubeovnv1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-legacy"},
+	}
+	annLegacy := mixedCtrl.buildNatGwSpecAnnotationsWithDefaults(legacyGw)
+	require.NotContains(t, annLegacy, util.VpcNatGatewayExternalAttachmentModeAnnotation)
+	require.NotContains(t, annLegacy, util.VpcNatGatewayTransportNetworkAnnotation)
+	require.NotContains(t, annLegacy, util.VpcNatGatewayWanDeviceAnnotation)
+	require.NotContains(t, annLegacy, util.VpcNatGatewayWanGatewayAnnotation)
+	require.NotContains(t, annLegacy, util.VpcNatGatewayWanTableAnnotation)
+
+	optInGw := &kubeovnv1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gw-routed-veth-optin",
+			Annotations: map[string]string{
+				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
+			},
+		},
+	}
+	annOptIn := mixedCtrl.buildNatGwSpecAnnotationsWithDefaults(optInGw)
+	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annOptIn[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, "kube-system/default-ptp", annOptIn[util.VpcNatGatewayTransportNetworkAnnotation])
+	require.Equal(t, "bond0.2000", annOptIn[util.VpcNatGatewayWanDeviceAnnotation])
+	require.Equal(t, "117.149.249.65", annOptIn[util.VpcNatGatewayWanGatewayAnnotation])
+	require.Equal(t, "2000", annOptIn[util.VpcNatGatewayWanTableAnnotation])
 }
