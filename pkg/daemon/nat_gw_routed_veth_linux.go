@@ -21,6 +21,14 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+const (
+	// Policy rule priority constants for routed-veth WAN tables (e.g. bond0.2000..2009).
+	routedVethRulePriorityBase      = 10000
+	routedVethRulePriorityVlanBase  = 2000
+	routedVethRulePriorityRange     = 10
+	routedVethLinuxMainRulePriority = 32766
+)
+
 type routedVethManagedEIP struct {
 	wanTable int
 	priority int
@@ -139,17 +147,22 @@ func (c *Controller) resolveRoutedVethWanConfig(pod *corev1.Pod) (*routedVethWan
 	if err != nil || table <= 0 {
 		return nil, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanTableAnnotation, tableStr)
 	}
-	// Keep policy rule priority strictly ahead of Linux's built-in main table (32766).
-	priority := table
-	if priority >= 32766 {
-		priority = 10000 + (table % 20000)
-	}
 	return &routedVethWanConfig{
 		device:   device,
 		gateway:  gwIP,
 		table:    table,
-		priority: priority,
+		priority: routedVethRulePriority(table),
 	}, nil
+}
+
+func routedVethRulePriority(table int) int {
+	if table >= routedVethRulePriorityVlanBase && table < routedVethRulePriorityVlanBase+routedVethRulePriorityRange {
+		return routedVethRulePriorityBase + table
+	}
+	if table+routedVethRulePriorityBase < routedVethLinuxMainRulePriority {
+		return routedVethRulePriorityBase + table
+	}
+	return routedVethRulePriorityBase + routedVethRulePriorityVlanBase + (table % routedVethRulePriorityRange)
 }
 
 func inferPodEth0Provider(pod *corev1.Pod) string {
