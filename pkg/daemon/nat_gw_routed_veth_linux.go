@@ -75,7 +75,9 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 	if c.subnetsLister == nil {
 		return
 	}
-	subnets, err := c.subnetsLister.List(labels.Everything())
+	subnets, err := c.subnetsLister.List(labels.SelectorFromSet(labels.Set{
+		util.NadMacvlanTypeLabel: "true",
+	}))
 	if err != nil {
 		klog.Errorf("routed-veth: failed to list subnets on node %s: %v", c.config.NodeName, err)
 		return
