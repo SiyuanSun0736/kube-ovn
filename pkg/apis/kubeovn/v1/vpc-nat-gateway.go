@@ -42,6 +42,9 @@ type VpcNatGateway struct {
 }
 
 type VpcNatGatewaySpec struct {
+	// PTPNAD names an existing Multus ptp attachment in the gateway namespace.
+	// Transport only: EIP provisioning is unsupported. Recreate the gateway to change attachment.
+	PTPNAD string `json:"ptpNad,omitempty"`
 	// Namespace where the NAT gateway StatefulSet/Pod will be created.
 	// If empty, defaults to the kube-ovn controller's own namespace (typically kube-system).
 	// +kubebuilder:validation:Optional

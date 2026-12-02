@@ -215,6 +215,9 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(key) }()
 	klog.Infof("handle add iptables eip %s", key)
 
+	if err := c.rejectPTPEIP(cachedEip); err != nil {
+		return err
+	}
 	if cachedEip.Status.Ready && cachedEip.Status.IP != "" {
 		if cachedEip.Spec.QoSPolicy == "" {
 			return nil
@@ -384,7 +387,7 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 			return nil
 		}
 
-		if vpcNatEnabled == "true" {
+		if vpcNatEnabled == "true" && cachedEip.Status.IP != "" {
 			var v4Cidr string
 			subnet, err := c.subnetsLister.Get(util.GetExternalNetwork(cachedEip.Spec.ExternalSubnet))
 			switch {
@@ -432,6 +435,9 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 		return nil
 	}
 
+	if err := c.rejectPTPEIP(cachedEip); err != nil {
+		return err
+	}
 	subnetName := util.GetExternalNetwork(cachedEip.Spec.ExternalSubnet)
 	subnet, err := c.subnetsLister.Get(subnetName)
 	if err != nil {

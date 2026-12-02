@@ -14,7 +14,10 @@ import (
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
 
-// VpcNatGwNameDefaultPrefix is the default prefix appended to the name of the NAT gateways
+// NatGwPTPNADAnnotation marks the transport-only net1 on controller-generated gateway Pods.
+const NatGwPTPNADAnnotation = "ovn.kubernetes.io/nat-gw-ptp-nad"
+
+// VpcNatGwNameDefaultPrefix is the default prefix appended to the name of the NAT gateways.
 const VpcNatGwNameDefaultPrefix = "vpc-nat-gw"
 
 // VpcNatGwNamePrefix is appended to the name of the StatefulSet and Pods for NAT gateways

@@ -831,6 +831,9 @@ spec:
                   type: object
             spec:
               type: object
+              x-kubernetes-validations:
+                - rule: 'has(self.ptpNad) == has(oldSelf.ptpNad) && (!has(self.ptpNad) || self.ptpNad == oldSelf.ptpNad)'
+                  message: ptpNad is immutable; recreate the gateway to change its attachment
               properties:
                 namespace:
                   type: string
@@ -859,6 +862,11 @@ spec:
                 qosPolicy:
                   type: string
                   description: QoS policy name to apply to the NAT gateway
+                ptpNad:
+                  type: string
+                  maxLength: 253
+                  minLength: 1
+                  description: Existing transport-only ptp NAD in the gateway namespace. Leave unset for legacy EIP networking.
                 noDefaultEIP:
                   type: boolean
                   description: Disable default EIP assignment

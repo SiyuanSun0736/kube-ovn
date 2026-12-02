@@ -228,6 +228,10 @@ function init() {
     # Send gratuitous ARP for all the IPs on the external network interface at initialization
     # This is especially useful to update the MAC of the nexthop we announce to the BGP speaker
     # Only send ARP if there are IP addresses on the external interface (skip in no-IPAM mode)
+    if [[ ${NAT_GW_PTP_TRANSPORT:-} == true ]]; then
+        check_inited
+        return
+    fi
     external_ips=$(ip -4 addr show dev $EXTERNAL_INTERFACE | awk '/inet /{print $2}' | cut -d/ -f1)
     if [ -n "$external_ips" ]; then
         echo "Sending gratuitous ARP for external IPs on $EXTERNAL_INTERFACE"
@@ -3034,6 +3038,12 @@ function stateless_dnat_del() {
 
 opt=$1
 shift
+if [[ ${NAT_GW_PTP_TRANSPORT:-} == true ]]; then
+    case $opt in
+        eip-add) echo "PTP net1 is transport-only; EIP assignment is unsupported" >&2; exit 1 ;;
+        eip-del) exit 0 ;; # No EIP on this interface belongs to this writer.
+    esac
+fi
 case $opt in
     stateless-init) stateless_init "$@" ;;
     stateless-fip-add) stateless_fip_add "$@" ;;

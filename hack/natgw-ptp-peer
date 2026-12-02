@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Print the current host peer of net1. Run on the node with the Pod sandbox netns path."""
+import json
+import subprocess
+import sys
+
+
+def links(*argv):
+    return json.loads(subprocess.check_output([*argv, 'ip', '-j', '-d', 'link', 'show']))
+
+
+def is_veth(link):
+    return link.get('linkinfo', {}).get('info_kind') == 'veth'
+
+
+def peer(netns):
+    pod = next((nic for nic in links('nsenter', '--net=' + netns, '--')
+                if nic['ifname'] == 'net1' and is_veth(nic)), None)
+    if not pod:
+        raise ValueError(f'{netns}: net1 is absent or not a veth')
+    for nic in links():
+        if (is_veth(nic) and nic['ifindex'] == pod.get('link_index') and
+                nic.get('link_index') == pod['ifindex']):
+            return nic['ifname']
+    raise ValueError(f'{netns}: net1 peer not found in current host namespace')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        sys.exit('usage: natgw-ptp-peer POD_SANDBOX_NETNS_PATH')
+    try:
+        print(peer(sys.argv[1]))
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))

@@ -295,7 +295,7 @@ func (c *Controller) hasNatGwPodOnLocalNode(eip *kubeovnv1.IptablesEIP) bool {
 	}
 
 	// Only announce routes for Running pods on local node
-	return pod.Spec.NodeName == c.config.NodeName && isPodRunning(pod)
+	return pod.Annotations[util.NatGwPTPNADAnnotation] == "" && pod.Spec.NodeName == c.config.NodeName && isPodRunning(pod)
 }
 
 // resolveEipRedirectTarget 解析当前 EIP 在本地网关 Pod 的重定向直通目标。

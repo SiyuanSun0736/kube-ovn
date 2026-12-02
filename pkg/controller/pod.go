@@ -2080,10 +2080,15 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 
 	result := make([]*kubeovnNet, 0, len(multusNets))
 	for _, attach := range multusNets {
+		ptpNet1 := pod.Annotations[util.VpcNatGatewayAnnotation] != "" && attach.InterfaceRequest == "net1" && pod.Annotations[util.NatGwPTPNADAnnotation] == attach.Namespace+"/"+attach.Name
 		network, err := c.netAttachLister.NetworkAttachmentDefinitions(attach.Namespace).Get(attach.Name)
 		if err != nil {
 			klog.Errorf("failed to get net-attach-def %s, %v", attach.Name, err)
 			if k8serrors.IsNotFound(err) && ignoreSubnetNotExist {
+				// Multus owns DEL for the transport attachment.
+				if ptpNet1 {
+					continue
+				}
 				// NAD deleted before pod, find subnet for cleanup
 				providerName := fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
 				subnetName := pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)]
@@ -2134,6 +2139,12 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 			return nil, err
 		}
 
+		if ptpNet1 {
+			if netCfg.Conf.Type != "ptp" {
+				return nil, fmt.Errorf("gateway pod %s/%s: NAD %s/%s is no longer ptp", pod.Namespace, pod.Name, attach.Namespace, attach.Name)
+			}
+			continue
+		}
 		// allocate kubeovn network
 		var providerName string
 		if util.IsOvnNetwork(netCfg) {

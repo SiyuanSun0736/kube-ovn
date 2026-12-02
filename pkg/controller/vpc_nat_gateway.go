@@ -1246,6 +1246,15 @@ func (c *Controller) execNatGwRulesInPods(pods []*corev1.Pod, operation string, 
 // their values come from Services, EndpointSlices and CRs, and the script validates every field
 // itself, but argv keeps a payload from ever reaching a shell parser in the first place.
 func (c *Controller) execNatGwRules(pod *corev1.Pod, operation string, rules []string) error {
+	// A script mounted from a host path may predate the transport-only mode.
+	if nad := pod.Annotations[util.NatGwPTPNADAnnotation]; nad != "" {
+		switch operation {
+		case natGwEipAdd:
+			return fmt.Errorf("pod %s/%s: cannot assign EIP %v to PTP transport %s", pod.Namespace, pod.Name, rules, nad)
+		case natGwEipDel:
+			return nil
+		}
+	}
 	lockKey := fmt.Sprintf("nat-gw-exec:%s/%s", pod.Namespace, pod.Name)
 
 	c.vpcNatGwExecKeyMutex.LockKey(lockKey)
@@ -1324,8 +1333,25 @@ func (c *Controller) setNatGwAPIAccess(annotations map[string]string) error {
 		networkAttachments = append([]string{externalNetworkAttachment}, networkAttachments...)
 	}
 
-	// Attach the NADs to the Pod by adding them to the special annotation
-	annotations[nadv1.NetworkAttachmentAnnot] = strings.Join(networkAttachments, ",")
+	if annotations[util.NatGwPTPNADAnnotation] != "" {
+		var selections []nadv1.NetworkSelectionElement
+		if err := json.Unmarshal([]byte(annotations[nadv1.NetworkAttachmentAnnot]), &selections); err != nil {
+			return err
+		}
+		for _, sel := range selections {
+			if sel.Namespace == namespace && sel.Name == name {
+				return fmt.Errorf("API NAD %s/%s is already attached", namespace, name)
+			}
+		}
+		selections = append(selections, nadv1.NetworkSelectionElement{Namespace: namespace, Name: name})
+		buf, err := json.Marshal(selections)
+		if err != nil {
+			return err
+		}
+		annotations[nadv1.NetworkAttachmentAnnot] = string(buf)
+	} else {
+		annotations[nadv1.NetworkAttachmentAnnot] = strings.Join(networkAttachments, ",")
+	}
 
 	// Set the network route to the API, so we can reach it
 	return c.setNatGwAPIRoute(annotations, namespace, name)
@@ -1415,6 +1441,12 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		return nil, err
 	}
 
+	delete(templateAnnotations, util.NatGwPTPNADAnnotation)
+	if gw.Spec.PTPNAD != "" {
+		if err := c.setPTPNetworks(gw, templateAnnotations, additionalNetworks); err != nil {
+			return nil, err
+		}
+	}
 	// Restart logic to fix #5072
 	if oldSts != nil && len(oldSts.Spec.Template.Annotations) != 0 {
 		if _, ok := oldSts.Spec.Template.Annotations[util.VpcNatGatewayContainerRestartAnnotation]; !ok && natGwPodContainerRestartCount > 0 {
@@ -1498,30 +1530,39 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		return nil, err
 	}
 
-	// Set the default routes to the external network
-	net1Subnet, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets))
-	if err != nil {
-		klog.Error(err)
-		return nil, err
-	}
-
-	routes = routes[0:0]
-	net1V4Gateway, net1V6Gateway := util.SplitStringIP(net1Subnet.Spec.Gateway)
-	if net1V4Gateway != "" {
-		routes = append(routes, request.Route{Destination: "0.0.0.0/0", Gateway: net1V4Gateway})
-	}
-	if net1V6Gateway != "" {
-		routes = append(routes, request.Route{Destination: "::/0", Gateway: net1V6Gateway})
-	}
-	// TODO:// check NAD if has ipam to disable ipam
-	if !gw.Spec.NoDefaultEIP {
-		if err = setPodRoutesAnnotation(templateAnnotations, net1Subnet.Spec.Provider, routes); err != nil {
+	var net1V4Gateway, net1V6Gateway string
+	if gw.Spec.PTPNAD != "" {
+		provider := eth0SubnetProvider
+		if provider == "" {
+			provider = util.OvnProvider
+		}
+		templateAnnotations[fmt.Sprintf(util.DefaultRouteAnnotationTemplate, provider)] = "false"
+	} else {
+		// Set the default routes to the external network
+		net1Subnet, err := c.subnetsLister.Get(util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets))
+		if err != nil {
 			klog.Error(err)
 			return nil, err
 		}
-	} else if !util.IsOvnProvider(net1Subnet.Spec.Provider) {
-		// Legacy macvlan attachments without an IPAM delegate need no kube-ovn allocation.
-		templateAnnotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, net1Subnet.Spec.Provider)] = "true"
+
+		routes = routes[0:0]
+		net1V4Gateway, net1V6Gateway = util.SplitStringIP(net1Subnet.Spec.Gateway)
+		if net1V4Gateway != "" {
+			routes = append(routes, request.Route{Destination: "0.0.0.0/0", Gateway: net1V4Gateway})
+		}
+		if net1V6Gateway != "" {
+			routes = append(routes, request.Route{Destination: "::/0", Gateway: net1V6Gateway})
+		}
+		// TODO:// check NAD if has ipam to disable ipam
+		if !gw.Spec.NoDefaultEIP {
+			if err = setPodRoutesAnnotation(templateAnnotations, net1Subnet.Spec.Provider, routes); err != nil {
+				klog.Error(err)
+				return nil, err
+			}
+		} else if !util.IsOvnProvider(net1Subnet.Spec.Provider) {
+			// Legacy macvlan attachments without an IPAM delegate need no kube-ovn allocation.
+			templateAnnotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, net1Subnet.Spec.Provider)] = "true"
+		}
 	}
 
 	selectors := util.GenNatGwSelectors(gw.Spec.Selector)
@@ -1588,6 +1629,10 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		},
 	}
 
+	if gw.Spec.PTPNAD != "" {
+		container := &sts.Spec.Template.Spec.Containers[0]
+		container.Env = append(container.Env, corev1.EnvVar{Name: "NAT_GW_PTP_TRANSPORT", Value: "true"})
+	}
 	// BGP speaker is enabled on this instance, add a BGP speaker to the statefulset
 	if gw.Spec.BgpSpeaker.Enabled {
 		// We need to connect to the K8S API to make the BGP speaker work, this implies a ServiceAccount
@@ -1649,6 +1694,9 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 // getExternalSubnetNad returns the namespace and name of the NetworkAttachmentDefinition associated with
 // an external network attached to a NAT gateway
 func (c *Controller) getExternalSubnetNad(gw *kubeovnv1.VpcNatGateway) (string, string, error) {
+	if gw.Spec.PTPNAD != "" {
+		return c.natGwNamespace(gw), gw.Spec.PTPNAD, nil
+	}
 	externalNadNamespace := c.config.PodNamespace
 	// GetNatGwExternalNetwork returns the subnet name from ExternalSubnets, or "ovn-vpc-external-network" if empty
 	externalSubnetName := util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)
