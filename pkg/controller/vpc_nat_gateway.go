@@ -1599,7 +1599,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 	if isRoutedVeth {
 		containerEnv = append(containerEnv, corev1.EnvVar{
 			Name:  "EXTERNAL_ATTACHMENT_MODE",
-			Value: util.NatGwExternalAttachmentModePtp,
+			Value: util.NatGwExternalAttachmentModeRoutedVeth,
 		})
 	}
 
@@ -1751,9 +1751,6 @@ func (c *Controller) applyNatGwDefaultConfig(gw *kubeovnv1.VpcNatGateway, annota
 	// for gateways that explicitly opt into ptp so legacy macvlan gateways are untouched.
 	if !util.IsNatGwRoutedVethMode(annotations) {
 		return
-	}
-	if c.config != nil {
-		setAnnotationIfMissing(annotations, util.VpcNatGatewayTransportNetworkAnnotation, c.config.NatGwTransportNetwork)
 	}
 	c.applyNatGwSubnetWanDefaults(gw, annotations)
 }

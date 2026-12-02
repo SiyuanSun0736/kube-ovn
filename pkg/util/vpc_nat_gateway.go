@@ -139,15 +139,10 @@ func GenNatGwSelectors(selectors []string) map[string]string {
 	return s
 }
 
-// IsNatGwPtpMode reports whether the annotations enable ptp external attachment mode.
-func IsNatGwPtpMode(annotations map[string]string) bool {
-	mode := strings.TrimSpace(annotations[VpcNatGatewayExternalAttachmentModeAnnotation])
-	return mode == NatGwExternalAttachmentModePtp
-}
-
-// IsNatGwRoutedVethMode reports whether the annotations enable ptp/routed-veth external attachment mode.
+// IsNatGwRoutedVethMode reports whether the annotations enable routed-veth external attachment mode.
 func IsNatGwRoutedVethMode(annotations map[string]string) bool {
-	return IsNatGwPtpMode(annotations)
+	mode := strings.TrimSpace(annotations[VpcNatGatewayExternalAttachmentModeAnnotation])
+	return mode == NatGwExternalAttachmentModeRoutedVeth
 }
 
 // IsValidRoutedVethWanTable reports whether table is a valid non-reserved IPv4 routing table ID.

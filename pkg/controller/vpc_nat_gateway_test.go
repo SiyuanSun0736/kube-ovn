@@ -1234,7 +1234,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		Spec: kubeovnv1.VpcNatGatewaySpec{
 			Replicas: 3,
 			Annotations: map[string]string{
-				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModePtp,
+				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
 				util.VpcNatGatewayWanDeviceAnnotation:              "bond0.2002",
 				util.VpcNatGatewayWanGatewayAnnotation:             "117.149.249.129",
 				util.VpcNatGatewayWanTableAnnotation:               "2002",
@@ -1242,7 +1242,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		},
 	}
 	annOverride := ctrl.buildNatGwSpecAnnotationsWithDefaults(overrideGw)
-	require.Equal(t, util.NatGwExternalAttachmentModePtp, annOverride[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annOverride[util.VpcNatGatewayExternalAttachmentModeAnnotation])
 	require.Equal(t, "bond0.2002", annOverride[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.129", annOverride[util.VpcNatGatewayWanGatewayAnnotation])
 	require.Equal(t, "2002", annOverride[util.VpcNatGatewayWanTableAnnotation])
@@ -1277,7 +1277,7 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		},
 	}
 	annEmptyWan := ctrl.buildNatGwSpecAnnotationsWithDefaults(emptyWanGw)
-	require.Equal(t, util.NatGwExternalAttachmentModePtp, annEmptyWan[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annEmptyWan[util.VpcNatGatewayExternalAttachmentModeAnnotation])
 	valDev, hasDev := annEmptyWan[util.VpcNatGatewayWanDeviceAnnotation]
 	require.True(t, hasDev)
 	require.Empty(t, valDev)
@@ -1310,12 +1310,12 @@ func TestNatGwControllerDefaultsPrecedence(t *testing.T) {
 		},
 		Spec: kubeovnv1.VpcNatGatewaySpec{
 			Annotations: map[string]string{
-				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModePtp,
+				util.VpcNatGatewayExternalAttachmentModeAnnotation: util.NatGwExternalAttachmentModeRoutedVeth,
 			},
 		},
 	}
 	annOptIn := mixedCtrl.buildNatGwSpecAnnotationsWithDefaults(optInGw)
-	require.Equal(t, util.NatGwExternalAttachmentModePtp, annOptIn[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+	require.Equal(t, util.NatGwExternalAttachmentModeRoutedVeth, annOptIn[util.VpcNatGatewayExternalAttachmentModeAnnotation])
 	require.Equal(t, "bond0.2000", annOptIn[util.VpcNatGatewayWanDeviceAnnotation])
 	require.Equal(t, "117.149.249.65", annOptIn[util.VpcNatGatewayWanGatewayAnnotation])
 	require.Equal(t, "2000", annOptIn[util.VpcNatGatewayWanTableAnnotation])

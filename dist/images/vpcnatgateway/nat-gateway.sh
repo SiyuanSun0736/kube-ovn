@@ -230,7 +230,7 @@ function init() {
     # Send gratuitous ARP for all the IPs on the external network interface at initialization
     # This is especially useful to update the MAC of the nexthop we announce to the BGP speaker
     # Only send ARP if there are IP addresses on the external interface (skip in no-IPAM or routed-veth mode)
-    if [ "$EXTERNAL_ATTACHMENT_MODE" = "ptp" ]; then
+    if [ "$EXTERNAL_ATTACHMENT_MODE" = "routed-veth" ]; then
         echo "INFO: routed-veth mode enabled, skipping gratuitous ARP on $EXTERNAL_INTERFACE"
     else
         external_ips=$(ip -4 addr show dev $EXTERNAL_INTERFACE | awk '/inet /{print $2}' | cut -d/ -f1)
@@ -297,7 +297,7 @@ function del_vpc_external_route() {
 function add_eip() {
     # make sure inited
     check_inited
-    if [ "$EXTERNAL_ATTACHMENT_MODE" = "ptp" ]; then
+    if [ "$EXTERNAL_ATTACHMENT_MODE" = "routed-veth" ]; then
         for rule in $@
         do
             eip=${rule}
@@ -333,7 +333,7 @@ function add_eip() {
 function del_eip() {
     # Deletion is idempotent. A restarted gateway may not have initialized its
     # NAT chains yet, in which case the EIP is already absent.
-    if [ "$EXTERNAL_ATTACHMENT_MODE" = "ptp" ]; then
+    if [ "$EXTERNAL_ATTACHMENT_MODE" = "routed-veth" ]; then
         for rule in "$@"
         do
             arr=(${rule//,/ })

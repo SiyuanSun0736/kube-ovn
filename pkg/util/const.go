@@ -43,7 +43,7 @@ const (
 	VpcNatGatewayActivatedAnnotation        = "ovn.kubernetes.io/vpc_nat_gw_activated"
 	// Routed-veth external attachment mode annotations for VPC NAT Gateway
 	VpcNatGatewayExternalAttachmentModeAnnotation = "ovn.kubernetes.io/vpc_nat_gw_external_attachment_mode"
-	NatGwExternalAttachmentModePtp                = "ptp"
+	NatGwExternalAttachmentModeRoutedVeth         = "routed-veth"
 	NatGwExternalAttachmentModeMacvlan            = "macvlan"
 	VpcNatGatewayWanDeviceAnnotation              = "ovn.kubernetes.io/vpc_nat_gw_wan_device"
 	VpcNatGatewayWanGatewayAnnotation             = "ovn.kubernetes.io/vpc_nat_gw_wan_gateway"
