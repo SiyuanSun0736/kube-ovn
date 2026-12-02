@@ -21,7 +21,7 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
-type routedVethManagedVIP struct {
+type routedVethManagedEIP struct {
 	wanTable int
 	priority int
 }
@@ -35,7 +35,7 @@ type routedVethWanConfig struct {
 
 var (
 	routedVethMu           sync.Mutex
-	managedRoutedVethVIPs  = make(map[string]routedVethManagedVIP)
+	managedRoutedVethEIPs  = make(map[string]routedVethManagedEIP)
 	routedVethBootstrapped bool
 )
 
@@ -62,7 +62,7 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 		eipsByGw[eip.Spec.NatGwDp] = append(eipsByGw[eip.Spec.NatGwDp], eip.Spec.V4ip)
 	}
 
-	desiredVIPs := make(map[string]routedVethManagedVIP)
+	desiredEIPs := make(map[string]routedVethManagedEIP)
 	activeTables := make(map[int]bool)
 	hadTransientError := false
 
@@ -87,16 +87,16 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 			continue
 		}
 
-		vips := eipsByGw[natGwName]
-		if err := c.reconcileRoutedVethPod(pod, wanCfg, vips); err != nil {
+		gwEIPs := eipsByGw[natGwName]
+		if err := c.reconcileRoutedVethPod(pod, wanCfg, gwEIPs); err != nil {
 			klog.Errorf("routed-veth: failed to reconcile pod %s/%s (gw=%s): %v", pod.Namespace, pod.Name, natGwName, err)
 			hadTransientError = true
 			continue
 		}
 
 		activeTables[wanCfg.table] = true
-		for _, vip := range vips {
-			desiredVIPs[vip] = routedVethManagedVIP{
+		for _, eip := range gwEIPs {
+			desiredEIPs[eip] = routedVethManagedEIP{
 				wanTable: wanCfg.table,
 				priority: wanCfg.priority,
 			}
@@ -104,12 +104,12 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 	}
 
 	if hadTransientError {
-		// Skip stale VIP cleanup on transient pod reconcile errors to avoid flapping active rules/routes.
+		// Skip stale EIP cleanup on transient pod reconcile errors to avoid flapping active rules/routes.
 		return
 	}
 
-	c.bootstrapManagedRoutedVethVIPs(activeTables)
-	cleanupStaleRoutedVethVIPs(desiredVIPs, activeTables)
+	c.bootstrapManagedRoutedVethEIPs(activeTables)
+	cleanupStaleRoutedVethEIPs(desiredEIPs, activeTables)
 }
 
 func (c *Controller) resolveRoutedVethWanConfig(pod *corev1.Pod) (*routedVethWanConfig, error) {
@@ -248,7 +248,7 @@ func ensureRoutedVethPointToPoint(podNetns string, hostVeth *netlink.Veth, hostI
 	})
 }
 
-func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethWanConfig, vips []string) error {
+func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethWanConfig, eips []string) error {
 	eth0Provider := inferPodEth0Provider(pod)
 	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, eth0Provider)
 	podNetns, err := ovs.GetInterfacePodNs(portName)
@@ -297,17 +297,17 @@ func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethW
 		return err
 	}
 
-	for _, vipStr := range vips {
-		vip := net.ParseIP(vipStr).To4()
-		if vip == nil {
-			klog.Errorf("routed-veth: invalid IPv4 VIP %q for pod %s/%s", vipStr, pod.Namespace, pod.Name)
+	for _, eipStr := range eips {
+		eip := net.ParseIP(eipStr).To4()
+		if eip == nil {
+			klog.Errorf("routed-veth: invalid IPv4 EIP %q for pod %s/%s", eipStr, pod.Namespace, pod.Name)
 			continue
 		}
-		if err := ensureRoutedVethVIPRouting(vip, net1IP, hostVeth.Index, wanCfg); err != nil {
+		if err := ensureRoutedVethEIPRouting(eip, net1IP, hostVeth.Index, wanCfg); err != nil {
 			return err
 		}
 		routedVethMu.Lock()
-		managedRoutedVethVIPs[vipStr] = routedVethManagedVIP{
+		managedRoutedVethEIPs[eipStr] = routedVethManagedEIP{
 			wanTable: wanCfg.table,
 			priority: wanCfg.priority,
 		}
@@ -381,23 +381,23 @@ func ensureRoutedVethTableRoutes(hostIfindex int, net1IP net.IP, wanIfindex int,
 	return nil
 }
 
-func ensureRoutedVethVIPRouting(vip, net1IP net.IP, hostIfindex int, wanCfg *routedVethWanConfig) error {
-	vipDst := &net.IPNet{IP: vip, Mask: net.CIDRMask(32, 32)}
+func ensureRoutedVethEIPRouting(eip, net1IP net.IP, hostIfindex int, wanCfg *routedVethWanConfig) error {
+	eipDst := &net.IPNet{IP: eip, Mask: net.CIDRMask(32, 32)}
 	for _, table := range []int{0, wanCfg.table} {
 		route := &netlink.Route{
 			LinkIndex: hostIfindex,
-			Dst:       vipDst,
+			Dst:       eipDst,
 			Gw:        net1IP,
 			Table:     table,
 		}
 		if err := netlink.RouteReplace(route); err != nil {
-			return fmt.Errorf("replace VIP route %s via %s in table %d: %w", vipDst.String(), net1IP.String(), table, err)
+			return fmt.Errorf("replace EIP route %s via %s in table %d: %w", eipDst.String(), net1IP.String(), table, err)
 		}
 	}
 
 	rule := netlink.NewRule()
 	rule.Family = netlink.FAMILY_V4
-	rule.Src = vipDst
+	rule.Src = eipDst
 	rule.Table = wanCfg.table
 	rule.Priority = wanCfg.priority
 
@@ -406,48 +406,48 @@ func ensureRoutedVethVIPRouting(vip, net1IP net.IP, hostIfindex int, wanCfg *rou
 		return fmt.Errorf("list IPv4 policy rules: %w", err)
 	}
 	for _, r := range existing {
-		if r.Src != nil && r.Src.String() == vipDst.String() && r.Table == wanCfg.table && r.Priority == wanCfg.priority {
+		if r.Src != nil && r.Src.String() == eipDst.String() && r.Table == wanCfg.table && r.Priority == wanCfg.priority {
 			return nil
 		}
 	}
 	if err := netlink.RuleAdd(rule); err != nil {
-		return fmt.Errorf("add policy rule from %s lookup %d pref %d: %w", vipDst.String(), wanCfg.table, wanCfg.priority, err)
+		return fmt.Errorf("add policy rule from %s lookup %d pref %d: %w", eipDst.String(), wanCfg.table, wanCfg.priority, err)
 	}
 	return nil
 }
 
-func cleanupStaleRoutedVethVIPs(desiredVIPs map[string]routedVethManagedVIP, activeTables map[int]bool) {
+func cleanupStaleRoutedVethEIPs(desiredEIPs map[string]routedVethManagedEIP, activeTables map[int]bool) {
 	routedVethMu.Lock()
 	defer routedVethMu.Unlock()
 
-	for vipStr, info := range managedRoutedVethVIPs {
-		if desired, ok := desiredVIPs[vipStr]; ok && desired == info {
+	for eipStr, info := range managedRoutedVethEIPs {
+		if desired, ok := desiredEIPs[eipStr]; ok && desired == info {
 			continue
 		}
-		vip := net.ParseIP(vipStr).To4()
-		if vip == nil {
-			delete(managedRoutedVethVIPs, vipStr)
+		eip := net.ParseIP(eipStr).To4()
+		if eip == nil {
+			delete(managedRoutedVethEIPs, eipStr)
 			continue
 		}
-		vipDst := &net.IPNet{IP: vip, Mask: net.CIDRMask(32, 32)}
+		eipDst := &net.IPNet{IP: eip, Mask: net.CIDRMask(32, 32)}
 
 		rule := netlink.NewRule()
 		rule.Family = netlink.FAMILY_V4
-		rule.Src = vipDst
+		rule.Src = eipDst
 		rule.Table = info.wanTable
 		rule.Priority = info.priority
 		if err := netlink.RuleDel(rule); err != nil && !os.IsNotExist(err) {
-			klog.Errorf("routed-veth: failed to delete rule from %s lookup %d pref %d: %v", vipDst.String(), info.wanTable, info.priority, err)
+			klog.Errorf("routed-veth: failed to delete rule from %s lookup %d pref %d: %v", eipDst.String(), info.wanTable, info.priority, err)
 		}
 
 		for _, table := range []int{0, info.wanTable} {
-			route := &netlink.Route{Dst: vipDst, Table: table}
+			route := &netlink.Route{Dst: eipDst, Table: table}
 			if err := netlink.RouteDel(route); err != nil && !os.IsNotExist(err) {
-				klog.Errorf("routed-veth: failed to delete VIP route %s in table %d: %v", vipDst.String(), table, err)
+				klog.Errorf("routed-veth: failed to delete EIP route %s in table %d: %v", eipDst.String(), table, err)
 			}
 		}
 
-		delete(managedRoutedVethVIPs, vipStr)
+		delete(managedRoutedVethEIPs, eipStr)
 		if !activeTables[info.wanTable] {
 			cleanupUnusedWanTable(info.wanTable)
 		}
@@ -461,10 +461,10 @@ func cleanupUnusedWanTable(wanTable int) {
 	}
 }
 
-// bootstrapManagedRoutedVethVIPs seeds managedRoutedVethVIPs from existing kernel
-// policy rules on daemon startup so stale VIP rules/routes left before a restart
+// bootstrapManagedRoutedVethEIPs seeds managedRoutedVethEIPs from existing kernel
+// policy rules on daemon startup so stale EIP rules/routes left before a restart
 // are cleaned up.
-func (c *Controller) bootstrapManagedRoutedVethVIPs(activeTables map[int]bool) {
+func (c *Controller) bootstrapManagedRoutedVethEIPs(activeTables map[int]bool) {
 	routedVethMu.Lock()
 	if routedVethBootstrapped {
 		routedVethMu.Unlock()
@@ -496,9 +496,9 @@ func (c *Controller) bootstrapManagedRoutedVethVIPs(activeTables map[int]bool) {
 		if !activeTables[r.Table] && (r.Table < 100 || r.Priority != expectedPriority) {
 			continue
 		}
-		vipStr := r.Src.IP.To4().String()
-		if _, exists := managedRoutedVethVIPs[vipStr]; !exists {
-			managedRoutedVethVIPs[vipStr] = routedVethManagedVIP{
+		eipStr := r.Src.IP.To4().String()
+		if _, exists := managedRoutedVethEIPs[eipStr]; !exists {
+			managedRoutedVethEIPs[eipStr] = routedVethManagedEIP{
 				wanTable: r.Table,
 				priority: r.Priority,
 			}

@@ -48,7 +48,7 @@ fi
 VPC_INTERFACE=${VPC_INTERFACE:-"eth0"}
 EXTERNAL_INTERFACE=${EXTERNAL_INTERFACE:-"net1"}
 EXTERNAL_ATTACHMENT_MODE=${EXTERNAL_ATTACHMENT_MODE:-""}
-ROUTED_VETH_VIP_LABEL="lo:ko-rvip"
+ROUTED_VETH_EIP_LABEL="lo:ko-reip"
 # Debug mode: set to "true" to enable verbose QoS debugging output
 # In production, leave this as "false" to reduce log volume
 QOS_DEBUG=${QOS_DEBUG:-"false"}
@@ -302,8 +302,8 @@ function add_eip() {
         do
             eip=${rule}
             eip_without_prefix=(${eip//\// })
-            if ! ip -4 addr show dev lo label "$ROUTED_VETH_VIP_LABEL" | grep -qw "${eip_without_prefix}/32"; then
-                exec_cmd "ip addr add ${eip_without_prefix}/32 dev lo label $ROUTED_VETH_VIP_LABEL"
+            if ! ip -4 addr show dev lo label "$ROUTED_VETH_EIP_LABEL" | grep -qw "${eip_without_prefix}/32"; then
+                exec_cmd "ip addr add ${eip_without_prefix}/32 dev lo label $ROUTED_VETH_EIP_LABEL"
             fi
         done
         return 0
@@ -339,8 +339,8 @@ function del_eip() {
             arr=(${rule//,/ })
             eip=${arr[0]}
             eip_without_prefix=(${eip//\// })
-            if ip -4 addr show dev lo label "$ROUTED_VETH_VIP_LABEL" | grep -qw "${eip_without_prefix}/32"; then
-                exec_cmd "ip addr del ${eip_without_prefix}/32 dev lo label $ROUTED_VETH_VIP_LABEL"
+            if ip -4 addr show dev lo label "$ROUTED_VETH_EIP_LABEL" | grep -qw "${eip_without_prefix}/32"; then
+                exec_cmd "ip addr del ${eip_without_prefix}/32 dev lo label $ROUTED_VETH_EIP_LABEL"
             fi
         done
         return 0
