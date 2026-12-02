@@ -1455,9 +1455,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 
 	userAnnotations := gw.Spec.Annotations
 	if c.config.EnableNatGwPtp {
-		_, inSpec := gw.Spec.Annotations[util.VpcNatGatewayExternalAttachmentModeAnnotation]
-		_, inMeta := gw.Annotations[util.VpcNatGatewayExternalAttachmentModeAnnotation]
-		if !inSpec && !inMeta {
+		if _, inSpec := gw.Spec.Annotations[util.VpcNatGatewayExternalAttachmentModeAnnotation]; !inSpec {
 			copied := make(map[string]string, len(gw.Spec.Annotations)+1)
 			for k, v := range gw.Spec.Annotations {
 				copied[k] = v

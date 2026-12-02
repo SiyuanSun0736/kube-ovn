@@ -1208,12 +1208,12 @@ func TestGenNatGwStatefulSetEnableNatGwPtp(t *testing.T) {
 			wantModeAnnotVal: "macvlan",
 		},
 		{
-			name:             "enabled_flag_respects_explicit_meta_annotation",
+			name:             "enabled_flag_defaults_when_only_meta_annotation_set",
 			enableNatGwPtp:   true,
 			metaAnnotations:  map[string]string{util.VpcNatGatewayExternalAttachmentModeAnnotation: "macvlan"},
-			wantRoutedVeth:   false,
+			wantRoutedVeth:   true,
 			wantReplicas:     1,
-			wantModeAnnotVal: "macvlan",
+			wantModeAnnotVal: util.NatGwExternalAttachmentModeRoutedVeth,
 		},
 		{
 			name:             "enabled_flag_with_explicit_replicas",
