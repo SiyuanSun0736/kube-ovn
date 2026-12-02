@@ -1173,3 +1173,117 @@ func TestCleanRateAndBurstLimit(t *testing.T) {
 	require.Equal(t, "fallback", cleanBurstLimit("abc", "fallback"))
 	require.Equal(t, "fallback", cleanBurstLimit("", "fallback"))
 }
+
+func TestGenNatGwStatefulSetEnableNatGwPtp(t *testing.T) {
+	tests := []struct {
+		name             string
+		enableNatGwPtp   bool
+		metaAnnotations  map[string]string
+		specAnnotations  map[string]string
+		replicas         int32
+		wantRoutedVeth   bool
+		wantReplicas     int32
+		wantModeAnnotVal string
+	}{
+		{
+			name:             "disabled_flag_defaults_to_macvlan_and_replica_1",
+			enableNatGwPtp:   false,
+			wantRoutedVeth:   false,
+			wantReplicas:     1,
+			wantModeAnnotVal: "",
+		},
+		{
+			name:             "enabled_flag_defaults_to_routed_veth_and_replica_1",
+			enableNatGwPtp:   true,
+			wantRoutedVeth:   true,
+			wantReplicas:     1,
+			wantModeAnnotVal: util.NatGwExternalAttachmentModeRoutedVeth,
+		},
+		{
+			name:             "enabled_flag_respects_explicit_spec_annotation",
+			enableNatGwPtp:   true,
+			specAnnotations:  map[string]string{util.VpcNatGatewayExternalAttachmentModeAnnotation: "macvlan"},
+			wantRoutedVeth:   false,
+			wantReplicas:     1,
+			wantModeAnnotVal: "macvlan",
+		},
+		{
+			name:             "enabled_flag_respects_explicit_meta_annotation",
+			enableNatGwPtp:   true,
+			metaAnnotations:  map[string]string{util.VpcNatGatewayExternalAttachmentModeAnnotation: "macvlan"},
+			wantRoutedVeth:   false,
+			wantReplicas:     1,
+			wantModeAnnotVal: "macvlan",
+		},
+		{
+			name:             "enabled_flag_with_explicit_replicas",
+			enableNatGwPtp:   true,
+			replicas:         2,
+			wantRoutedVeth:   true,
+			wantReplicas:     2,
+			wantModeAnnotVal: util.NatGwExternalAttachmentModeRoutedVeth,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lan := &kubeovnv1.Subnet{
+				ObjectMeta: metav1.ObjectMeta{Name: "lan"},
+				Spec: kubeovnv1.SubnetSpec{
+					Provider:  util.OvnProvider,
+					CIDRBlock: "10.0.0.0/24",
+					Gateway:   "10.0.0.1",
+				},
+			}
+			wan := &kubeovnv1.Subnet{
+				ObjectMeta: metav1.ObjectMeta{Name: "external"},
+				Spec: kubeovnv1.SubnetSpec{
+					Provider:  "wan.default",
+					CIDRBlock: "192.168.1.0/24",
+					Gateway:   "192.168.1.1",
+				},
+			}
+			gw := &kubeovnv1.VpcNatGateway{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "gw",
+					Annotations: tc.metaAnnotations,
+				},
+				Spec: kubeovnv1.VpcNatGatewaySpec{
+					Namespace:       "default",
+					Subnet:          lan.Name,
+					LanIP:           "10.0.0.2",
+					ExternalSubnets: []string{wan.Name},
+					Annotations:     tc.specAnnotations,
+					Replicas:        tc.replicas,
+				},
+			}
+
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Subnets: []*kubeovnv1.Subnet{lan, wan},
+			})
+			require.NoError(t, err)
+
+			c := fc.fakeController
+			c.config.EnableNatGwPtp = tc.enableNatGwPtp
+
+			sts, err := c.genNatGwStatefulSet(gw, nil, 0)
+			require.NoError(t, err)
+			require.NotNil(t, sts.Spec.Replicas)
+			require.Equal(t, tc.wantReplicas, *sts.Spec.Replicas)
+			require.Equal(t, tc.wantRoutedVeth, util.IsNatGwRoutedVethMode(sts.Spec.Template.Annotations))
+			require.Equal(t, tc.wantModeAnnotVal, sts.Spec.Template.Annotations[util.VpcNatGatewayExternalAttachmentModeAnnotation])
+
+			hasModeEnv := false
+			for _, env := range sts.Spec.Template.Spec.Containers[0].Env {
+				if env.Name == "EXTERNAL_ATTACHMENT_MODE" && env.Value == util.NatGwExternalAttachmentModeRoutedVeth {
+					hasModeEnv = true
+				}
+			}
+			require.Equal(t, tc.wantRoutedVeth, hasModeEnv)
+
+			if tc.specAnnotations == nil {
+				require.Nil(t, gw.Spec.Annotations)
+			}
+		})
+	}
+}

@@ -1453,9 +1453,23 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 		additionalNetworks = gw.Annotations[nadv1.NetworkAttachmentAnnot]
 	}
 
+	userAnnotations := gw.Spec.Annotations
+	if c.config.EnableNatGwPtp {
+		_, inSpec := gw.Spec.Annotations[util.VpcNatGatewayExternalAttachmentModeAnnotation]
+		_, inMeta := gw.Annotations[util.VpcNatGatewayExternalAttachmentModeAnnotation]
+		if !inSpec && !inMeta {
+			copied := make(map[string]string, len(gw.Spec.Annotations)+1)
+			for k, v := range gw.Spec.Annotations {
+				copied[k] = v
+			}
+			copied[util.VpcNatGatewayExternalAttachmentModeAnnotation] = util.NatGwExternalAttachmentModeRoutedVeth
+			userAnnotations = copied
+		}
+	}
+
 	// Generate StatefulSet Pod template annotations.
 	// User-defined annotations (gw.Spec.Annotations) are used as base, system annotations are set on top.
-	templateAnnotations, err := util.GenNatGwPodAnnotations(gw.Spec.Annotations, gw, externalNadNamespace, externalNadName, eth0SubnetProvider, additionalNetworks)
+	templateAnnotations, err := util.GenNatGwPodAnnotations(userAnnotations, gw, externalNadNamespace, externalNadName, eth0SubnetProvider, additionalNetworks)
 	if err != nil {
 		klog.Errorf("vpc nat gateway annotation generation failed: %s", err.Error())
 		return nil, err
