@@ -17,6 +17,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 
@@ -200,41 +201,71 @@ func (c *Controller) isRoutedVethTableInUse(table int, excludeSubnet string) (bo
 			}
 		}
 	}
+	routedVethMu.Lock()
+	for _, info := range managedRoutedVethEIPs {
+		if info.wanTable == table {
+			routedVethMu.Unlock()
+			return true, nil
+		}
+	}
+	routedVethMu.Unlock()
+
 	return false, nil
 }
 
-func (c *Controller) reconcileRoutedVethSubnet(event *subnetEvent) error {
-	if event == nil {
+func (c *Controller) cleanupUnusedManagedWanTables(keepTable int) error {
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{
+		Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
+	}, netlink.RT_FILTER_PROTOCOL)
+	if err != nil {
+		return fmt.Errorf("list proto %d routes: %w", routedVethNetlinkProtocol, err)
+	}
+	seen := make(map[int]bool)
+	for i := range routes {
+		table := routes[i].Table
+		if table <= 0 || table == keepTable || seen[table] {
+			continue
+		}
+		seen[table] = true
+		inUse, err := c.isRoutedVethTableInUse(table, "")
+		if err != nil {
+			return err
+		}
+		if !inUse {
+			cleanupUnusedWanTable(table)
+		}
+	}
+	return nil
+}
+
+func (c *Controller) reconcileRoutedVethSubnet(subnetName string) error {
+	if subnetName == "" || c.subnetsLister == nil {
 		return nil
 	}
 
 	routedVethReconcileMu.Lock()
 	defer routedVethReconcileMu.Unlock()
 
-	var oldSubnet, newSubnet *kubeovnv1.Subnet
-	if event.oldObj != nil {
-		oldSubnet, _ = event.oldObj.(*kubeovnv1.Subnet)
-	}
-	if event.newObj != nil {
-		newSubnet, _ = event.newObj.(*kubeovnv1.Subnet)
+	subnet, err := c.subnetsLister.Get(subnetName)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return c.cleanupUnusedManagedWanTables(0)
+		}
+		return err
 	}
 
-	oldCfg, oldManaged, _ := resolveSubnetRoutedVethWanConfig(oldSubnet)
-	newCfg, newManaged, newErr := resolveSubnetRoutedVethWanConfig(newSubnet)
-
-	if oldManaged && oldCfg != nil && (!newManaged || newCfg == nil || oldCfg.table != newCfg.table) {
-		inUse, err := c.isRoutedVethTableInUse(oldCfg.table, oldSubnet.Name)
-		if err != nil {
-			klog.Errorf("routed-veth: failed to check whether table %d is still in use after subnet %s update: %v", oldCfg.table, oldSubnet.Name, err)
-			return err
-		}
-		if !inUse {
-			cleanupUnusedWanTable(oldCfg.table)
-		}
+	newCfg, newManaged, newErr := resolveSubnetRoutedVethWanConfig(subnet)
+	keepTable := 0
+	if newManaged && newCfg != nil {
+		keepTable = newCfg.table
+	}
+	if err := c.cleanupUnusedManagedWanTables(keepTable); err != nil {
+		klog.Errorf("routed-veth: failed to cleanup unused WAN tables for subnet %s: %v", subnetName, err)
+		return err
 	}
 
 	if newErr != nil {
-		klog.Errorf("routed-veth: failed to resolve WAN config for subnet %s on node %s: %v", newSubnet.Name, c.config.NodeName, newErr)
+		klog.Errorf("routed-veth: failed to resolve WAN config for subnet %s on node %s: %v", subnet.Name, c.config.NodeName, newErr)
 		return newErr
 	}
 	if !newManaged || newCfg == nil {
@@ -243,7 +274,7 @@ func (c *Controller) reconcileRoutedVethSubnet(event *subnetEvent) error {
 
 	if err := c.ensureRoutedVethSubnetDefaultRoute(newCfg); err != nil {
 		klog.Errorf("routed-veth: failed to ensure outbound default route for subnet %s (device=%s, gw=%s, table=%d): %v",
-			newSubnet.Name, newCfg.device, newCfg.gateway.String(), newCfg.table, err)
+			subnet.Name, newCfg.device, newCfg.gateway.String(), newCfg.table, err)
 		return err
 	}
 	return nil

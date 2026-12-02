@@ -572,7 +572,7 @@ func TestRoutedVethSubnetOutboundAndCleanupNetns(t *testing.T) {
 		}
 
 		// 1. Subnet creation installs table 2000 default route even with zero Pods and zero EIPs.
-		require.NoError(t, c.reconcileRoutedVethSubnet(&subnetEvent{newObj: extSubnet}))
+		require.NoError(t, c.reconcileRoutedVethSubnet(extSubnet.Name))
 
 		routes2000, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
 		require.NoError(t, err)
@@ -592,7 +592,7 @@ func TestRoutedVethSubnetOutboundAndCleanupNetns(t *testing.T) {
 
 		// 3. Deleting the Subnet removes table 2000 default route while keeping manual table 20173 untouched.
 		require.NoError(t, subnetIndexer.Delete(extSubnet))
-		require.NoError(t, c.reconcileRoutedVethSubnet(&subnetEvent{oldObj: extSubnet}))
+		require.NoError(t, c.reconcileRoutedVethSubnet(extSubnet.Name))
 
 		routes2000, err = netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
 		require.NoError(t, err)

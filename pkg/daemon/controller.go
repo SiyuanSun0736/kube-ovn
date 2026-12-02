@@ -58,7 +58,7 @@ type Controller struct {
 	vpcsSynced cache.InformerSynced
 
 	macvlanSubnetQueue    workqueue.TypedRateLimitingInterface[*subnetEvent]
-	routedVethSubnetQueue workqueue.TypedRateLimitingInterface[*subnetEvent]
+	routedVethSubnetQueue workqueue.TypedRateLimitingInterface[string]
 	routedVethTriggerCh   chan struct{}
 
 	ovnEipsLister kubeovnlister.OvnEipLister
@@ -151,7 +151,7 @@ func NewController(config *Configuration,
 		vpcsSynced: vpcInformer.Informer().HasSynced,
 
 		macvlanSubnetQueue:    newTypedRateLimitingQueue[*subnetEvent]("MacvlanSubnet", nil),
-		routedVethSubnetQueue: newTypedRateLimitingQueue[*subnetEvent]("RoutedVethSubnet", nil),
+		routedVethSubnetQueue: newTypedRateLimitingQueue[string]("RoutedVethSubnet", nil),
 		routedVethTriggerCh:   make(chan struct{}, 1),
 
 		ovnEipsLister: ovnEipInformer.Lister(),
@@ -665,7 +665,9 @@ func (c *Controller) enqueueAddSubnet(obj any) {
 		c.macvlanSubnetQueue.Add(event)
 	}
 	if subnetHasRoutedVethWanConfig(obj) {
-		c.routedVethSubnetQueue.Add(event)
+		if subnet, ok := obj.(*kubeovnv1.Subnet); ok {
+			c.routedVethSubnetQueue.Add(subnet.Name)
+		}
 		c.triggerRoutedVethReconcile()
 	}
 }
@@ -677,7 +679,11 @@ func (c *Controller) enqueueUpdateSubnet(oldObj, newObj any) {
 		c.macvlanSubnetQueue.Add(event)
 	}
 	if subnetHasRoutedVethWanConfig(oldObj) || subnetHasRoutedVethWanConfig(newObj) {
-		c.routedVethSubnetQueue.Add(event)
+		if subnet, ok := newObj.(*kubeovnv1.Subnet); ok {
+			c.routedVethSubnetQueue.Add(subnet.Name)
+		} else if subnet, ok := oldObj.(*kubeovnv1.Subnet); ok {
+			c.routedVethSubnetQueue.Add(subnet.Name)
+		}
 		c.triggerRoutedVethReconcile()
 	}
 }
@@ -704,7 +710,7 @@ func (c *Controller) enqueueDeleteSubnet(obj any) {
 		c.macvlanSubnetQueue.Add(event)
 	}
 	if subnetHasRoutedVethWanConfig(subnet) {
-		c.routedVethSubnetQueue.Add(event)
+		c.routedVethSubnetQueue.Add(subnet.Name)
 		c.triggerRoutedVethReconcile()
 	}
 }
@@ -747,20 +753,20 @@ func (c *Controller) runRoutedVethSubnetWorker() {
 }
 
 func (c *Controller) processNextRoutedVethSubnetItem() bool {
-	obj, shutdown := c.routedVethSubnetQueue.Get()
+	key, shutdown := c.routedVethSubnetQueue.Get()
 	if shutdown {
 		return false
 	}
 
-	err := func(obj *subnetEvent) error {
-		defer c.routedVethSubnetQueue.Done(obj)
-		if err := c.reconcileRoutedVethSubnet(obj); err != nil {
-			c.routedVethSubnetQueue.AddRateLimited(obj)
-			return fmt.Errorf("error syncing routed-veth subnet %v: %w, requeuing", obj, err)
+	err := func(key string) error {
+		defer c.routedVethSubnetQueue.Done(key)
+		if err := c.reconcileRoutedVethSubnet(key); err != nil {
+			c.routedVethSubnetQueue.AddRateLimited(key)
+			return fmt.Errorf("error syncing routed-veth subnet %s: %w, requeuing", key, err)
 		}
-		c.routedVethSubnetQueue.Forget(obj)
+		c.routedVethSubnetQueue.Forget(key)
 		return nil
-	}(obj)
+	}(key)
 	if err != nil {
 		utilruntime.HandleError(err)
 		return true
