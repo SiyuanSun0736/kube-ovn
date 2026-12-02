@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strconv"
 	"strings"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -142,6 +143,22 @@ func IsNatGwRoutedVethMode(annotations map[string]string) bool {
 	return annotations[VpcNatGatewayExternalAttachmentModeAnnotation] == NatGwExternalAttachmentModeRoutedVeth
 }
 
+// GetNatGwReplicas returns the desired StatefulSet replica count from gateway annotations,
+// defaulting to 1 when unset or invalid.
+func GetNatGwReplicas(gw *kubeovnv1.VpcNatGateway) int32 {
+	for _, annots := range []map[string]string{gw.Spec.Annotations, gw.Annotations} {
+		if annots == nil {
+			continue
+		}
+		if raw := strings.TrimSpace(annots[VpcNatGatewayReplicasAnnotation]); raw != "" {
+			if n, err := strconv.ParseInt(raw, 10, 32); err == nil && n > 0 {
+				return int32(n)
+			}
+		}
+	}
+	return 1
+}
+
 func parseMultusNetworkItem(token, defaultIface string) (map[string]any, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
@@ -276,13 +293,15 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 		result[k] = v
 	}
 
-	// Inherit routed-veth annotations from gw.Annotations if not already set in gw.Spec.Annotations
+	// Inherit routed-veth and multi-replica annotations from gw.Annotations if not already set in gw.Spec.Annotations
 	for _, key := range []string{
 		VpcNatGatewayExternalAttachmentModeAnnotation,
 		VpcNatGatewayTransportNetworkAnnotation,
 		VpcNatGatewayWanDeviceAnnotation,
 		VpcNatGatewayWanGatewayAnnotation,
 		VpcNatGatewayWanTableAnnotation,
+		VpcNatGatewayReplicasAnnotation,
+		VpcNatGatewayLanIPPoolAnnotation,
 	} {
 		if _, exists := result[key]; !exists && gw.Annotations != nil {
 			if val, ok := gw.Annotations[key]; ok {
@@ -314,7 +333,16 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 	// Set system annotations (overwrites any conflicting user annotations)
 	result[VpcNatGatewayAnnotation] = gw.Name
 	result[fmt.Sprintf(LogicalSwitchAnnotationTemplate, p)] = gw.Spec.Subnet
-	result[fmt.Sprintf(IPAddressAnnotationTemplate, p)] = gw.Spec.LanIP
+	if GetNatGwReplicas(gw) > 1 {
+		if lanPool := strings.TrimSpace(result[VpcNatGatewayLanIPPoolAnnotation]); lanPool != "" {
+			result[fmt.Sprintf(IPPoolAnnotationTemplate, p)] = lanPool
+		}
+		// In multi-replica mode, omit fixed single-IP annotation so each Pod gets an
+		// independent eth0 LAN IP, MAC, and OVN port from the pool or subnet IPAM.
+		delete(result, fmt.Sprintf(IPAddressAnnotationTemplate, p))
+	} else {
+		result[fmt.Sprintf(IPAddressAnnotationTemplate, p)] = gw.Spec.LanIP
+	}
 
 	// We're using a custom provider, we need to override the default network of the pod so that the
 	// default VPC/Subnet of the cluster isn't accidentally injected.

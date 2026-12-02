@@ -285,6 +285,8 @@ func routedVethAnnotationsChanged(oldAnnots, newAnnots map[string]string) bool {
 		util.VpcNatGatewayWanDeviceAnnotation,
 		util.VpcNatGatewayWanGatewayAnnotation,
 		util.VpcNatGatewayWanTableAnnotation,
+		util.VpcNatGatewayReplicasAnnotation,
+		util.VpcNatGatewayLanIPPoolAnnotation,
 	} {
 		if oldAnnots[key] != newAnnots[key] {
 			return true
@@ -543,8 +545,13 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	}
 	isEstablished := gw.Status.HairpinSNAT != ""
 	if !isEstablished && c.podsLister != nil {
-		if pod, podErr := c.getNatGwPod(key, c.natGwNamespace(gw)); podErr == nil && pod != nil {
-			isEstablished = pod.Annotations[util.VpcNatGatewayInitAnnotation] != ""
+		if pods, podErr := c.getNatGwPods(key, c.natGwNamespace(gw), false); podErr == nil {
+			for _, pod := range pods {
+				if pod.Annotations[util.VpcNatGatewayInitAnnotation] != "" {
+					isEstablished = true
+					break
+				}
+			}
 		}
 	}
 	if gw.Status.DataplaneMode == "" && mode == util.NatDataplaneModeStatelessNft && isEstablished {
@@ -581,19 +588,21 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 
 	var natGwPodContainerRestartCount int32
 	var backfillErr error
-	pod, err := c.getNatGwPod(key, c.natGwNamespace(gw))
-	if err == nil {
-		if backfillErr = c.backfillVpcNatGwLanIPFromPod(pod, key); backfillErr != nil {
-			// backfill failed (e.g. subnet lister not synced, API patch error).
-			// Continue the reconcile so the StatefulSet is still created/updated,
-			// then return backfillErr at the end so the work queue retries with
-			// rate-limited backoff.
-			klog.Warningf("failed to backfill lanIP for vpc nat gateway %s: %v; will retry", key, backfillErr)
-		}
-		for _, containerStatus := range pod.Status.ContainerStatuses {
-			if containerStatus.Name == vpcNatGwContainerName {
-				natGwPodContainerRestartCount = containerStatus.RestartCount
-				break
+	pods, podErr := c.getNatGwPods(key, c.natGwNamespace(gw), false)
+	if podErr == nil {
+		for _, pod := range pods {
+			if err = c.backfillVpcNatGwLanIPFromPod(pod, key); err != nil && backfillErr == nil {
+				// backfill failed (e.g. subnet lister not synced, API patch error).
+				// Continue the reconcile so the StatefulSet is still created/updated,
+				// then return backfillErr at the end so the work queue retries with
+				// rate-limited backoff.
+				backfillErr = err
+				klog.Warningf("failed to backfill lanIP for vpc nat gateway %s: %v; will retry", key, backfillErr)
+			}
+			for _, containerStatus := range pod.Status.ContainerStatuses {
+				if containerStatus.Name == vpcNatGwContainerName && containerStatus.RestartCount > natGwPodContainerRestartCount {
+					natGwPodContainerRestartCount = containerStatus.RestartCount
+				}
 			}
 		}
 	}
@@ -693,8 +702,8 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	}
 
 	// Hairpin SNAT and TCP connlimit/synlimit are hot-applied like QoS: the gateway script rewrites the chain in place.
-	// getNatGwPod only returns a running pod, and only an initialized one holds the chains.
-	if pod != nil {
+	// getNatGwPods only returns running pods, and only initialized ones hold the chains.
+	for _, pod := range pods {
 		if _, hasInit := pod.Annotations[util.VpcNatGatewayInitAnnotation]; hasInit {
 			if err = c.syncNatGwHairpinSNAT(gw, pod); err != nil {
 				return err
@@ -764,41 +773,60 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 
 	// subnet for vpc-nat-gw has been checked when create vpc-nat-gw
 
-	pod, err := c.getNatGwPod(key, c.natGwNamespace(gw))
+	pods, err := c.getNatGwPods(key, c.natGwNamespace(gw), false)
 	if err != nil {
-		err := fmt.Errorf("failed to get nat gw %s pod: %w", gw.Name, err)
+		err := fmt.Errorf("failed to get nat gw %s pods: %w", gw.Name, err)
 		klog.Error(err)
 		return err
 	}
 
-	if pod.Status.Phase != corev1.PodRunning {
-		time.Sleep(10 * time.Second)
-		err = fmt.Errorf("failed to init vpc nat gateway %s, pod is not ready", key)
-		klog.Error(err)
-		return err
+	var initAny bool
+	for _, pod := range pods {
+		if _, hasInit := pod.Annotations[util.VpcNatGatewayInitAnnotation]; hasInit {
+			continue
+		}
+		if err := c.initNatGwPod(gw, pod, key, dataplaneMode); err != nil {
+			return err
+		}
+		initAny = true
 	}
-
-	if _, hasInit := pod.Annotations[util.VpcNatGatewayInitAnnotation]; hasInit {
+	if !initAny {
 		return nil
 	}
+
+	c.updateVpcFloatingIPQueue.Add(key)
+	c.updateVpcDnatQueue.Add(key)
+	c.updateVpcSnatQueue.Add(key)
+	c.updateVpcSubnetQueue.Add(key)
+	c.updateVpcEipQueue.Add(key)
+	return nil
+}
+
+func (c *Controller) initNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod, key, dataplaneMode string) error {
 	natGwCreatedAT = pod.CreationTimestamp.Format("2006-01-02T15:04:05")
-	klog.V(3).Infof("nat gw pod '%s' inited at %s", key, natGwCreatedAT)
+	klog.V(3).Infof("nat gw pod '%s/%s' inited at %s", pod.Namespace, pod.Name, natGwCreatedAT)
 	// During initialization, when KubeOVN is running on non primary cni mode, we need to ensure the NAT gateway interfaces
 	// are properly configured. We extract the interfaces from the runtime Pod annotations (network-status).
 	var interfaces []string
 	if c.config.EnableNonPrimaryCNI {
-		// extract external nad interface name
-		externalNadNs, externalNadName, nadErr := c.getExternalSubnetNad(gw)
-		if nadErr != nil {
-			klog.Errorf("failed to get external subnet NAD for gateway %s: %v", gw.Name, nadErr)
-			return nadErr
-		}
 		networkStatusAnnotations := pod.Annotations[nadv1.NetworkStatusAnnot]
-		externalNadFullName := fmt.Sprintf("%s/%s", externalNadNs, externalNadName)
-		externalNadIfName, err := util.GetNadInterfaceFromNetworkStatusAnnotation(networkStatusAnnotations, externalNadFullName)
-		if err != nil {
-			klog.Errorf("failed to extract external nad interface name from runtime Pod annotation network-status, %v", err)
-			return err
+		var externalNadIfName string
+		if util.IsNatGwRoutedVethMode(pod.Annotations) {
+			externalNadIfName = util.NatGwExternalInterface
+		} else {
+			// extract external nad interface name
+			externalNadNs, externalNadName, nadErr := c.getExternalSubnetNad(gw)
+			if nadErr != nil {
+				klog.Errorf("failed to get external subnet NAD for gateway %s: %v", gw.Name, nadErr)
+				return nadErr
+			}
+			externalNadFullName := fmt.Sprintf("%s/%s", externalNadNs, externalNadName)
+			var err error
+			externalNadIfName, err = util.GetNadInterfaceFromNetworkStatusAnnotation(networkStatusAnnotations, externalNadFullName)
+			if err != nil {
+				klog.Errorf("failed to extract external nad interface name from runtime Pod annotation network-status, %v", err)
+				return err
+			}
 		}
 		// extract vpc nad interface name
 		providers, err := c.getPodProviders(pod)
@@ -828,7 +856,7 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 	}
 	// Routed through execNatGwRulesInPods like the hairpin command below, so the whole init path
 	// goes through the one exec seam the tests stub.
-	if err = c.execNatGwRulesInPods([]*corev1.Pod{pod}, natGwInit, interfaces); err != nil {
+	if err := c.execNatGwRulesInPods([]*corev1.Pod{pod}, natGwInit, interfaces); err != nil {
 		// Check if this is a transient initialization error (e.g., first attempt before iptables chains are created)
 		// The init script may fail on first run but succeed on retry after chains are established
 		klog.Warningf("vpc nat gateway %s init attempt failed (will retry): %v", key, err)
@@ -842,40 +870,40 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 			return err
 		}
 	}
-	if err = c.patchNatGwDataplaneModeStatus(key, dataplaneMode); err != nil {
+	if err := c.patchNatGwDataplaneModeStatus(key, dataplaneMode); err != nil {
 		klog.Errorf("failed to patch dataplane mode %s for nat gw %s: %v", dataplaneMode, key, err)
 		return err
 	}
 
 	mode := hairpinSNATMode(gw)
-	if err = c.execNatGwRulesInPods([]*corev1.Pod{pod}, natGwHairpinSNATSet, []string{mode}); err != nil {
+	if err := c.execNatGwRulesInPods([]*corev1.Pod{pod}, natGwHairpinSNATSet, []string{mode}); err != nil {
 		klog.Errorf("failed to set hairpin snat state %s for nat gw %s, %v", mode, key, err)
 		return err
 	}
-	if err = c.patchNatGwHairpinSNATStatus(key, mode); err != nil {
+	if err := c.patchNatGwHairpinSNATStatus(key, mode); err != nil {
 		klog.Errorf("failed to patch hairpin snat status for nat gw %s, %v", key, err)
 		return err
 	}
 
-	if err = c.syncNatGwTCPConnLimit(gw, pod, true); err != nil {
+	if err := c.syncNatGwTCPConnLimit(gw, pod, true); err != nil {
 		klog.Errorf("failed to set tcp connlimit during init for nat gw %s: %v", key, err)
 		return err
 	}
 
-	if err = c.syncNatGwTCPSynRateLimit(gw, pod, true); err != nil {
+	if err := c.syncNatGwTCPSynRateLimit(gw, pod, true); err != nil {
 		klog.Errorf("failed to set tcp syn limit during init for nat gw %s: %v", key, err)
 		return err
 	}
 
 	if gw.Spec.QoSPolicy != "" {
-		if err = c.execNatGwQoS(gw, gw.Spec.QoSPolicy, QoSAdd); err != nil {
+		if err := c.execNatGwQoS(gw, gw.Spec.QoSPolicy, QoSAdd); err != nil {
 			klog.Errorf("failed to add qos for nat gw %s, %v", key, err)
 			return err
 		}
 	}
 	// if update qos success, will update nat gw status
 	if gw.Spec.QoSPolicy != gw.Status.QoSPolicy {
-		if err = c.patchNatGwQoSStatus(key, gw.Spec.QoSPolicy); err != nil {
+		if err := c.patchNatGwQoSStatus(key, gw.Spec.QoSPolicy); err != nil {
 			klog.Errorf("failed to patch status for nat gw %s, %v", key, err)
 			return err
 		}
@@ -887,14 +915,8 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 		return err
 	}
 
-	c.updateVpcFloatingIPQueue.Add(key)
-	c.updateVpcDnatQueue.Add(key)
-	c.updateVpcSnatQueue.Add(key)
-	c.updateVpcSubnetQueue.Add(key)
-	c.updateVpcEipQueue.Add(key)
-
 	patch := util.KVPatch{util.VpcNatGatewayInitAnnotation: "true"}
-	if err = util.PatchAnnotations(c.config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name, patch); err != nil {
+	if err := util.PatchAnnotations(c.config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name, patch); err != nil {
 		err := fmt.Errorf("failed to patch pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		klog.Error(err)
 		return err
@@ -1100,12 +1122,13 @@ func (c *Controller) handleUpdateNatGwSubnetRoute(natGwKey string) error {
 	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(natGwKey) }()
 	klog.Infof("handle update subnet route for nat gateway %s", natGwKey)
 
-	pod, err := c.getNatGwPod(natGwKey, c.natGwNamespace(gw))
+	pods, err := c.getNatGwPods(natGwKey, c.natGwNamespace(gw), false)
 	if err != nil {
-		err = fmt.Errorf("failed to get nat gw '%s' pod, %w", natGwKey, err)
+		err = fmt.Errorf("failed to get nat gw '%s' pods, %w", natGwKey, err)
 		klog.Error(err)
 		return err
 	}
+	pod := pods[0]
 
 	v4InternalGw, _, err := c.GetGwBySubnet(gw.Spec.Subnet)
 	if err != nil {
@@ -1178,7 +1201,7 @@ func (c *Controller) handleUpdateNatGwSubnetRoute(natGwKey string) error {
 			}
 		}
 		if len(rules) > 0 {
-			if err = c.execNatGwRules(pod, natGwSubnetRouteAdd, rules); err != nil {
+			if err = c.execNatGwRulesInPods(pods, natGwSubnetRouteAdd, rules); err != nil {
 				err = fmt.Errorf("failed to exec nat gateway rule, err: %w", err)
 				klog.Error(err)
 				return err
@@ -1188,7 +1211,7 @@ func (c *Controller) handleUpdateNatGwSubnetRoute(natGwKey string) error {
 
 	if len(toBeDelCIDRs) > 0 {
 		for _, cidr := range toBeDelCIDRs {
-			if err = c.execNatGwRules(pod, natGwSubnetRouteDel, []string{cidr}); err != nil {
+			if err = c.execNatGwRulesInPods(pods, natGwSubnetRouteDel, []string{cidr}); err != nil {
 				err = fmt.Errorf("failed to exec nat gateway rule, err: %w", err)
 				klog.Error(err)
 				return err
@@ -1583,7 +1606,7 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 			Labels:    labels,
 		},
 		Spec: v1.StatefulSetSpec{
-			Replicas: ptr.To(int32(1)),
+			Replicas: ptr.To(util.GetNatGwReplicas(gw)),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: labels,
 			},
@@ -2108,9 +2131,9 @@ func (c *Controller) execNatGwBandwidthLimitRules(gw *kubeovnv1.VpcNatGateway, r
 func (c *Controller) execNatGwQoSInPod(
 	gw *kubeovnv1.VpcNatGateway, r *kubeovnv1.QoSPolicyBandwidthLimitRule, operation string,
 ) error {
-	gwPod, err := c.getNatGwPod(gw.Name, c.natGwNamespace(gw))
+	gwPods, err := c.getNatGwPods(gw.Name, c.natGwNamespace(gw), false)
 	if err != nil {
-		klog.Errorf("failed to get nat gw pod, %v", err)
+		klog.Errorf("failed to get nat gw pods, %v", err)
 		return err
 	}
 	var addRules []string
@@ -2140,7 +2163,7 @@ func (c *Controller) execNatGwQoSInPod(
 		cidr, r.RateMax, r.BurstMax)
 	addRules = append(addRules, rule)
 
-	if err = c.execNatGwRules(gwPod, operation, addRules); err != nil {
+	if err = c.execNatGwRulesInPods(gwPods, operation, addRules); err != nil {
 		err = fmt.Errorf("failed to exec nat gateway rule, err: %w", err)
 		klog.Error(err)
 		return err
@@ -2169,19 +2192,22 @@ func (c *Controller) initVpcNatGw() error {
 	}
 
 	for _, gw := range gws {
-		pod, err := c.getNatGwPod(gw.Name, c.natGwNamespace(gw))
+		pods, err := c.getNatGwPods(gw.Name, c.natGwNamespace(gw), false)
 		if err != nil {
 			// the nat gw maybe deleted
-			err := fmt.Errorf("failed to get nat gw %s pod: %w", gw.Name, err)
+			err := fmt.Errorf("failed to get nat gw %s pods: %w", gw.Name, err)
 			klog.Error(err)
 			continue
 		}
 
-		if isNatGateway, natGateway := c.checkIsPodVpcNatGw(pod); isNatGateway {
-			if _, hasInit := pod.Annotations[util.VpcNatGatewayInitAnnotation]; hasInit {
-				continue
+		for _, pod := range pods {
+			if isNatGateway, natGateway := c.checkIsPodVpcNatGw(pod); isNatGateway {
+				if _, hasInit := pod.Annotations[util.VpcNatGatewayInitAnnotation]; hasInit {
+					continue
+				}
+				c.initVpcNatGatewayQueue.Add(natGateway)
+				break
 			}
-			c.initVpcNatGatewayQueue.Add(natGateway)
 		}
 	}
 	return nil

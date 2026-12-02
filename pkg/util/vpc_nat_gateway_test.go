@@ -496,6 +496,35 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 	if _, err := BuildNatGwMultusNetworks("null", "", "", ""); err == nil {
 		t.Errorf("expected error for null multus network object")
 	}
+
+	gwMulti := v1.VpcNatGateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gw-multi",
+			Annotations: map[string]string{
+				VpcNatGatewayExternalAttachmentModeAnnotation: NatGwExternalAttachmentModeRoutedVeth,
+				VpcNatGatewayTransportNetworkAnnotation:       "kube-system/natgw-ptp-noipam",
+				VpcNatGatewayReplicasAnnotation:               "2",
+				VpcNatGatewayLanIPPoolAnnotation:              "10.0.0.10,10.0.0.11",
+			},
+		},
+		Spec: v1.VpcNatGatewaySpec{
+			Subnet: "vpc-lan",
+			LanIP:  "10.0.0.10",
+		},
+	}
+	multiRes, err := GenNatGwPodAnnotations(nil, &gwMulti, "kube-system", "ext-subnet", OvnProvider, "")
+	if err != nil {
+		t.Fatalf("unexpected error for multi-replica annotations: %v", err)
+	}
+	if _, hasSingleIP := multiRes[IPAddressAnnotation]; hasSingleIP {
+		t.Errorf("expected single-IP annotation %s to be omitted in multi-replica mode", IPAddressAnnotation)
+	}
+	if multiRes[IPPoolAnnotation] != "10.0.0.10,10.0.0.11" {
+		t.Errorf("expected %s=10.0.0.10,10.0.0.11, got %q", IPPoolAnnotation, multiRes[IPPoolAnnotation])
+	}
+	if got := GetNatGwReplicas(&gwMulti); got != 2 {
+		t.Errorf("expected GetNatGwReplicas=2, got %d", got)
+	}
 }
 
 func TestGenNatGwBgpSpeakerContainer(t *testing.T) {
