@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/vishvananda/netlink"
@@ -19,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -26,7 +26,7 @@ import (
 const (
 	// routedVethNetlinkProtocol is a dedicated rtnetlink protocol identifier
 	// outside standard reserved rt_protos, used to tag kernel policy rules and
-	// routes managed by routed-veth so bootstrap/cleanup never touches manual rules.
+	// routes managed by routed-veth so stateless reconciliation never touches manual rules.
 	routedVethNetlinkProtocol = 198
 
 	// Policy rule priority constants for routed-veth WAN tables (e.g. bond0.2000..2009).
@@ -36,25 +36,137 @@ const (
 	routedVethLinuxMainRulePriority = 32766
 )
 
-type routedVethManagedEIP struct {
-	wanTable int
-	priority int
+type routedVethSubnetConfig struct {
+	subnetName string
+	cidr       *net.IPNet
+	device     string
+	gateway    net.IP
+	table      int
+	priority   int
 }
 
-type routedVethWanConfig struct {
-	device   string
-	gateway  net.IP
-	table    int
-	priority int
+type routedVethRuleKey struct {
+	src               string
+	table             int
+	priority          int
+	suppressPrefixlen int
 }
 
-var (
-	routedVethMu           sync.Mutex
-	managedRoutedVethEIPs  = make(map[string]routedVethManagedEIP)
-	routedVethBootstrapped bool
-)
+type routedVethDefaultRouteKey struct {
+	table   int
+	ifindex int
+	gw      string
+}
+
+type routedVethMainRouteKey struct {
+	dst     string
+	ifindex int
+	gw      string
+}
 
 func (c *Controller) reconcileNatGwRoutedVeth() {
+	c.reconcileRoutedVethSubnets()
+	c.reconcileRoutedVethPods()
+}
+
+func (c *Controller) reconcileRoutedVethSubnets() {
+	if c.subnetsLister == nil {
+		return
+	}
+	subnets, err := c.subnetsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("routed-veth: failed to list subnets on node %s: %v", c.config.NodeName, err)
+		return
+	}
+
+	desiredRules := make(map[routedVethRuleKey]*netlink.Rule)
+	desiredRoutes := make(map[routedVethDefaultRouteKey]*netlink.Route)
+	tableOwners := make(map[int]routedVethSubnetConfig)
+	hadTransientError := false
+
+	for _, subnet := range subnets {
+		cfg, managed, err := resolveMacvlanSubnetRoutedVethConfig(subnet)
+		if err != nil {
+			klog.Errorf("routed-veth: invalid config for subnet %s on node %s: %v", subnet.Name, c.config.NodeName, err)
+			continue
+		}
+		if !managed || cfg == nil {
+			continue
+		}
+
+		if existing, conflict := tableOwners[cfg.table]; conflict {
+			if existing.device != cfg.device || !existing.gateway.Equal(cfg.gateway) {
+				klog.Errorf("routed-veth: subnet %s (device=%s, gw=%s) conflicts with subnet %s (device=%s, gw=%s) on table %d; set %s explicitly",
+					cfg.subnetName, cfg.device, cfg.gateway.String(),
+					existing.subnetName, existing.device, existing.gateway.String(),
+					cfg.table, util.VpcNatGatewayWanTableAnnotation)
+				continue
+			}
+		} else {
+			tableOwners[cfg.table] = *cfg
+		}
+
+		wanLink, err := netlink.LinkByName(cfg.device)
+		if err != nil {
+			var linkNotFound netlink.LinkNotFoundError
+			if !errors.As(err, &linkNotFound) && !isNetlinkNotExist(err) {
+				klog.Errorf("routed-veth: lookup WAN device %s for subnet %s: %v", cfg.device, cfg.subnetName, err)
+				hadTransientError = true
+			}
+			continue
+		}
+
+		if err := ensureRoutedVethSysctls("", cfg.device); err != nil {
+			klog.Errorf("routed-veth: failed to configure sysctls on %s for subnet %s: %v", cfg.device, cfg.subnetName, err)
+			hadTransientError = true
+			continue
+		}
+
+		hasForeign, err := hasForeignDefaultRoute(cfg.table)
+		if err != nil {
+			klog.Errorf("routed-veth: failed to inspect default routes in table %d for subnet %s: %v", cfg.table, cfg.subnetName, err)
+			hadTransientError = true
+			continue
+		}
+		if hasForeign {
+			klog.Errorf("routed-veth: table %d already has a non-proto-%d default route, skipping subnet %s", cfg.table, routedVethNetlinkProtocol, cfg.subnetName)
+			continue
+		}
+
+		if err := ensureRoutedVethDefaultRoute(wanLink.Attrs().Index, cfg); err != nil {
+			klog.Errorf("routed-veth: failed to ensure default route for subnet %s (table=%d, dev=%s, gw=%s): %v",
+				cfg.subnetName, cfg.table, cfg.device, cfg.gateway.String(), err)
+			hadTransientError = true
+			continue
+		}
+
+		desiredRoutes[routedVethDefaultRouteKey{
+			table:   cfg.table,
+			ifindex: wanLink.Attrs().Index,
+			gw:      cfg.gateway.String(),
+		}] = newRoutedVethDefaultRoute(wanLink.Attrs().Index, cfg)
+
+		suppressRule := newRoutedVethSuppressMainRule(cfg.cidr, cfg.priority-1)
+		tableRule := newRoutedVethSubnetRule(cfg.cidr, cfg.table, cfg.priority)
+		for _, rule := range []*netlink.Rule{suppressRule, tableRule} {
+			if err := ensureRoutedVethRule(rule); err != nil {
+				klog.Errorf("routed-veth: failed to ensure policy rule for subnet %s (src=%s, table=%d, pref=%d): %v",
+					cfg.subnetName, cfg.cidr.String(), rule.Table, rule.Priority, err)
+				hadTransientError = true
+				continue
+			}
+			desiredRules[ruleKeyFromNetlink(rule)] = rule
+		}
+	}
+
+	if hadTransientError {
+		return
+	}
+
+	cleanupStaleRoutedVethSubnetState(desiredRules, desiredRoutes)
+}
+
+func (c *Controller) reconcileRoutedVethPods() {
 	pods, err := c.podsLister.List(labels.SelectorFromSet(labels.Set{
 		util.VpcNatGatewayLabel: "true",
 	}))
@@ -77,8 +189,7 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 		eipsByGw[eip.Spec.NatGwDp] = append(eipsByGw[eip.Spec.NatGwDp], eip.Spec.V4ip)
 	}
 
-	desiredEIPs := make(map[string]routedVethManagedEIP)
-	activeTables := make(map[int]bool)
+	desiredMainRoutes := make(map[routedVethMainRouteKey]struct{})
 	hadTransientError := false
 
 	for _, pod := range pods {
@@ -95,71 +206,91 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 			continue
 		}
 
-		wanCfg, err := c.resolveRoutedVethWanConfig(pod)
-		if err != nil {
-			klog.Errorf("routed-veth: invalid WAN config for pod %s/%s (gw=%s): %v", pod.Namespace, pod.Name, natGwName, err)
-			hadTransientError = true
-			continue
-		}
-
 		gwEIPs := eipsByGw[natGwName]
-		if err := c.reconcileRoutedVethPod(pod, wanCfg, gwEIPs); err != nil {
+		routes, err := c.reconcileRoutedVethPod(pod, gwEIPs)
+		if err != nil {
 			klog.Errorf("routed-veth: failed to reconcile pod %s/%s (gw=%s): %v", pod.Namespace, pod.Name, natGwName, err)
 			hadTransientError = true
 			continue
 		}
-
-		activeTables[wanCfg.table] = true
-		for _, eip := range gwEIPs {
-			desiredEIPs[eip] = routedVethManagedEIP{
-				wanTable: wanCfg.table,
-				priority: wanCfg.priority,
-			}
+		for _, rk := range routes {
+			desiredMainRoutes[rk] = struct{}{}
 		}
 	}
 
 	if hadTransientError {
-		// Skip stale EIP cleanup on transient pod reconcile errors to avoid flapping active rules/routes.
 		return
 	}
 
-	c.bootstrapManagedRoutedVethEIPs()
-	cleanupStaleRoutedVethEIPs(desiredEIPs, activeTables)
+	cleanupStaleRoutedVethMainRoutes(desiredMainRoutes)
 }
 
-func (c *Controller) resolveRoutedVethWanConfig(pod *corev1.Pod) (*routedVethWanConfig, error) {
-	node, err := c.nodesLister.Get(c.config.NodeName)
-	if err != nil {
-		return nil, fmt.Errorf("get node %s: %w", c.config.NodeName, err)
+func resolveMacvlanSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVethSubnetConfig, bool, error) {
+	if subnet == nil {
+		return nil, false, nil
 	}
-
-	lookup := func(key string) string {
-		if v := strings.TrimSpace(pod.Annotations[key]); v != "" {
-			return v
-		}
-		return strings.TrimSpace(node.Annotations[key])
-	}
-
-	device := lookup(util.VpcNatGatewayWanDeviceAnnotation)
+	device := strings.TrimSpace(subnet.Annotations[util.NadMacvlanMasterAnnotation])
 	if device == "" {
-		return nil, fmt.Errorf("missing %s on pod or node", util.VpcNatGatewayWanDeviceAnnotation)
+		return nil, false, nil
 	}
-	gwStr := lookup(util.VpcNatGatewayWanGatewayAnnotation)
-	gwIP := net.ParseIP(gwStr).To4()
+
+	cidr, err := extractIPv4CIDR(subnet.Spec.CIDRBlock)
+	if err != nil {
+		return nil, true, fmt.Errorf("invalid CIDRBlock %q: %w", subnet.Spec.CIDRBlock, err)
+	}
+	gwIP := extractIPv4Gateway(subnet.Spec.Gateway)
 	if gwIP == nil {
-		return nil, fmt.Errorf("invalid IPv4 %s=%q", util.VpcNatGatewayWanGatewayAnnotation, gwStr)
+		return nil, true, fmt.Errorf("invalid IPv4 gateway %q", subnet.Spec.Gateway)
 	}
-	tableStr := lookup(util.VpcNatGatewayWanTableAnnotation)
-	table, err := strconv.Atoi(tableStr)
-	if err != nil || table <= 0 {
-		return nil, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanTableAnnotation, tableStr)
+
+	var table int
+	if tableStr := strings.TrimSpace(subnet.Annotations[util.VpcNatGatewayWanTableAnnotation]); tableStr != "" {
+		parsed, err := strconv.Atoi(tableStr)
+		if err != nil || !util.IsValidRoutedVethWanTable(parsed) {
+			return nil, true, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanTableAnnotation, tableStr)
+		}
+		table = parsed
+	} else {
+		parsed, ok := util.ParseRoutedVethWanTableFromDevice(device)
+		if !ok {
+			return nil, true, fmt.Errorf("cannot derive routing table from device %q", device)
+		}
+		table = parsed
 	}
-	return &routedVethWanConfig{
-		device:   device,
-		gateway:  gwIP,
-		table:    table,
-		priority: routedVethRulePriority(table),
-	}, nil
+
+	return &routedVethSubnetConfig{
+		subnetName: subnet.Name,
+		cidr:       cidr,
+		device:     device,
+		gateway:    gwIP,
+		table:      table,
+		priority:   routedVethRulePriority(table),
+	}, true, nil
+}
+
+func extractIPv4CIDR(cidrBlock string) (*net.IPNet, error) {
+	for _, part := range strings.Split(cidrBlock, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(part)
+		if err == nil && ipNet.IP.To4() != nil {
+			ipNet.IP = ipNet.IP.Mask(ipNet.Mask)
+			return ipNet, nil
+		}
+	}
+	return nil, fmt.Errorf("no IPv4 CIDR found")
+}
+
+func extractIPv4Gateway(gateway string) net.IP {
+	for _, part := range strings.Split(gateway, ",") {
+		part = strings.TrimSpace(part)
+		if ip := net.ParseIP(part).To4(); ip != nil {
+			return ip
+		}
+	}
+	return nil
 }
 
 func routedVethRulePriority(table int) int {
@@ -268,82 +399,81 @@ func ensureRoutedVethPointToPoint(podNetns string, hostVeth *netlink.Veth, hostI
 	})
 }
 
-func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, wanCfg *routedVethWanConfig, eips []string) error {
+func (c *Controller) reconcileRoutedVethPod(pod *corev1.Pod, eips []string) ([]routedVethMainRouteKey, error) {
 	eth0Provider := inferPodEth0Provider(pod)
 	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, eth0Provider)
 	podNetns, err := ovs.GetInterfacePodNs(portName)
 	if err != nil {
-		return fmt.Errorf("get pod netns for %s: %w", portName, err)
+		return nil, fmt.Errorf("get pod netns for %s: %w", portName, err)
 	}
 	if podNetns == "" {
-		return fmt.Errorf("empty pod netns for %s", portName)
+		return nil, fmt.Errorf("empty pod netns for %s", portName)
 	}
 
 	peerIfindex, net1IP, err := inspectPodNet1(podNetns)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	hostLink, err := netlink.LinkByIndex(peerIfindex)
 	if err != nil {
-		return fmt.Errorf("lookup host peer ifindex %d: %w", peerIfindex, err)
+		return nil, fmt.Errorf("lookup host peer ifindex %d: %w", peerIfindex, err)
 	}
 	hostVeth, ok := hostLink.(*netlink.Veth)
 	if !ok {
-		return fmt.Errorf("host peer %s (ifindex %d) is not a veth", hostLink.Attrs().Name, peerIfindex)
+		return nil, fmt.Errorf("host peer %s (ifindex %d) is not a veth", hostLink.Attrs().Name, peerIfindex)
 	}
 	if hostVeth.Attrs().MasterIndex != 0 {
-		return fmt.Errorf("host peer %s is attached to master index %d, expected unbridged routed-veth", hostVeth.Attrs().Name, hostVeth.Attrs().MasterIndex)
+		return nil, fmt.Errorf("host peer %s is attached to master index %d, expected unbridged routed-veth", hostVeth.Attrs().Name, hostVeth.Attrs().MasterIndex)
 	}
 
 	hostIP, derivedPodIP := deriveRoutedVethTransportPair(hostVeth.Index)
 	if net1IP == nil || net1IP.Equal(derivedPodIP) {
 		if err := ensureRoutedVethPointToPoint(podNetns, hostVeth, hostIP, derivedPodIP); err != nil {
-			return err
+			return nil, err
 		}
 		net1IP = derivedPodIP
 	}
 
-	wanLink, err := netlink.LinkByName(wanCfg.device)
-	if err != nil {
-		return fmt.Errorf("lookup WAN device %s: %w", wanCfg.device, err)
+	if err := ensureRoutedVethSysctls(hostVeth.Attrs().Name, ""); err != nil {
+		return nil, err
 	}
 
-	if err := ensureRoutedVethSysctls(hostVeth.Attrs().Name, wanCfg.device); err != nil {
-		return err
-	}
-
-	if err := ensureRoutedVethTableRoutes(hostVeth.Index, net1IP, wanLink.Attrs().Index, wanCfg); err != nil {
-		return err
-	}
-
+	var mainRoutes []routedVethMainRouteKey
 	for _, eipStr := range eips {
 		eip := net.ParseIP(eipStr).To4()
 		if eip == nil {
 			klog.Errorf("routed-veth: invalid IPv4 EIP %q for pod %s/%s", eipStr, pod.Namespace, pod.Name)
 			continue
 		}
-		if err := ensureRoutedVethEIPRouting(eip, net1IP, hostVeth.Index, wanCfg); err != nil {
-			return err
+		eipDst := &net.IPNet{IP: eip, Mask: net.CIDRMask(32, 32)}
+		route := &netlink.Route{
+			LinkIndex: hostVeth.Index,
+			Dst:       eipDst,
+			Gw:        net1IP,
+			Table:     unix.RT_TABLE_MAIN,
+			Protocol:  netlink.RouteProtocol(routedVethNetlinkProtocol),
 		}
-		routedVethMu.Lock()
-		managedRoutedVethEIPs[eipStr] = routedVethManagedEIP{
-			wanTable: wanCfg.table,
-			priority: wanCfg.priority,
+		if err := netlink.RouteReplace(route); err != nil {
+			return nil, fmt.Errorf("replace main EIP route %s via %s dev %s: %w", eipDst.String(), net1IP.String(), hostVeth.Attrs().Name, err)
 		}
-		routedVethMu.Unlock()
+		mainRoutes = append(mainRoutes, routedVethMainRouteKey{
+			dst:     eipDst.String(),
+			ifindex: hostVeth.Index,
+			gw:      net1IP.String(),
+		})
 	}
 
 	// Write ifalias last: speaker treats its presence as the readiness signal that
-	// host return routes and WAN policy routing are already in place.
+	// host return routes are already in place.
 	desiredAlias := util.GenNatGwHostVethAlias(string(pod.UID), util.NatGwExternalInterface)
 	if desiredAlias != "" && hostVeth.Attrs().Alias != desiredAlias {
 		if err := netlink.LinkSetAlias(hostVeth, desiredAlias); err != nil {
-			return fmt.Errorf("set alias %q on %s: %w", desiredAlias, hostVeth.Attrs().Name, err)
+			return nil, fmt.Errorf("set alias %q on %s: %w", desiredAlias, hostVeth.Attrs().Name, err)
 		}
 		klog.Infof("routed-veth: set ifalias %q on host peer %s for pod %s/%s", desiredAlias, hostVeth.Attrs().Name, pod.Namespace, pod.Name)
 	}
-	return nil
+	return mainRoutes, nil
 }
 
 func ensureRoutedVethSysctls(hostVethName, wanDevice string) error {
@@ -356,6 +486,9 @@ func ensureRoutedVethSysctls(hostVethName, wanDevice string) error {
 		}
 	}
 	for _, dev := range []string{hostVethName, wanDevice} {
+		if dev == "" {
+			continue
+		}
 		path := filepath.Join("/proc/sys/net/ipv4/conf", dev, "rp_filter")
 		cur, err := os.ReadFile(path) // #nosec G304 - dev is a validated netlink device name
 		if err != nil {
@@ -375,185 +508,186 @@ func writeSysctl(path, value string) error {
 	return os.WriteFile(path, []byte(value), 0o600)
 }
 
-func ensureRoutedVethTableRoutes(hostIfindex int, net1IP net.IP, wanIfindex int, wanCfg *routedVethWanConfig) error {
-	net1Dst := &net.IPNet{IP: net1IP, Mask: net.CIDRMask(32, 32)}
-	linkRoute := &netlink.Route{
-		LinkIndex: hostIfindex,
-		Dst:       net1Dst,
-		Scope:     netlink.SCOPE_LINK,
-		Table:     wanCfg.table,
-		Protocol:  netlink.RouteProtocol(routedVethNetlinkProtocol),
+func hasForeignDefaultRoute(table int) (bool, error) {
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{
+		Table: table,
+	}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		return false, err
 	}
-	if err := netlink.RouteReplace(linkRoute); err != nil {
-		return fmt.Errorf("replace link route %s in table %d: %w", net1Dst.String(), wanCfg.table, err)
+	for i := range routes {
+		rt := routes[i]
+		if rt.Dst == nil || rt.Dst.String() == "0.0.0.0/0" {
+			if rt.Protocol != netlink.RouteProtocol(routedVethNetlinkProtocol) {
+				return true, nil
+			}
+		}
 	}
+	return false, nil
+}
 
-	defaultDst := &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
-	defaultRoute := &netlink.Route{
+func newRoutedVethDefaultRoute(wanIfindex int, cfg *routedVethSubnetConfig) *netlink.Route {
+	return &netlink.Route{
 		LinkIndex: wanIfindex,
-		Dst:       defaultDst,
-		Gw:        wanCfg.gateway,
-		Table:     wanCfg.table,
+		Dst:       &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+		Gw:        cfg.gateway,
+		Table:     cfg.table,
 		Flags:     int(netlink.FLAG_ONLINK),
 		Protocol:  netlink.RouteProtocol(routedVethNetlinkProtocol),
 	}
-	if err := netlink.RouteReplace(defaultRoute); err != nil {
-		return fmt.Errorf("replace default route via %s dev %s in table %d: %w", wanCfg.gateway.String(), wanCfg.device, wanCfg.table, err)
+}
+
+func ensureRoutedVethDefaultRoute(wanIfindex int, cfg *routedVethSubnetConfig) error {
+	route := newRoutedVethDefaultRoute(wanIfindex, cfg)
+	if err := netlink.RouteReplace(route); err != nil {
+		return fmt.Errorf("replace default route via %s in table %d: %w", cfg.gateway.String(), cfg.table, err)
 	}
 	return nil
 }
 
-func newRoutedVethEIPRule(eipDst *net.IPNet, wanTable, priority int) *netlink.Rule {
+func newRoutedVethSuppressMainRule(cidr *net.IPNet, priority int) *netlink.Rule {
 	rule := netlink.NewRule()
 	rule.Family = netlink.FAMILY_V4
-	rule.Src = eipDst
+	rule.Src = cidr
+	rule.Table = unix.RT_TABLE_MAIN
+	rule.SuppressPrefixlen = 0
+	rule.Priority = priority
+	rule.Protocol = routedVethNetlinkProtocol
+	return rule
+}
+
+func newRoutedVethSubnetRule(cidr *net.IPNet, wanTable, priority int) *netlink.Rule {
+	rule := netlink.NewRule()
+	rule.Family = netlink.FAMILY_V4
+	rule.Src = cidr
 	rule.Table = wanTable
 	rule.Priority = priority
 	rule.Protocol = routedVethNetlinkProtocol
 	return rule
 }
 
-func isNetlinkNotExist(err error) bool {
-	return os.IsNotExist(err) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH)
+func ruleKeyFromNetlink(r *netlink.Rule) routedVethRuleKey {
+	src := ""
+	if r.Src != nil {
+		src = r.Src.String()
+	}
+	return routedVethRuleKey{
+		src:               src,
+		table:             r.Table,
+		priority:          r.Priority,
+		suppressPrefixlen: r.SuppressPrefixlen,
+	}
 }
 
-func ensureRoutedVethEIPRouting(eip, net1IP net.IP, hostIfindex int, wanCfg *routedVethWanConfig) error {
-	eipDst := &net.IPNet{IP: eip, Mask: net.CIDRMask(32, 32)}
-	for _, table := range []int{0, wanCfg.table} {
-		route := &netlink.Route{
-			LinkIndex: hostIfindex,
-			Dst:       eipDst,
-			Gw:        net1IP,
-			Table:     table,
-			Protocol:  netlink.RouteProtocol(routedVethNetlinkProtocol),
-		}
-		if err := netlink.RouteReplace(route); err != nil {
-			return fmt.Errorf("replace EIP route %s via %s in table %d: %w", eipDst.String(), net1IP.String(), table, err)
-		}
-	}
-
-	rule := newRoutedVethEIPRule(eipDst, wanCfg.table, wanCfg.priority)
-
-	existing, err := netlink.RuleList(netlink.FAMILY_V4)
+func ensureRoutedVethRule(rule *netlink.Rule) error {
+	existing, err := netlink.RuleListFiltered(netlink.FAMILY_V4, &netlink.Rule{
+		Priority: rule.Priority,
+	}, netlink.RT_FILTER_PRIORITY)
 	if err != nil {
-		return fmt.Errorf("list IPv4 policy rules: %w", err)
+		return fmt.Errorf("list policy rules at priority %d: %w", rule.Priority, err)
 	}
-	for _, r := range existing {
-		if r.Protocol == routedVethNetlinkProtocol && r.Src != nil && r.Src.String() == eipDst.String() && r.Table == wanCfg.table && r.Priority == wanCfg.priority {
+	wantKey := ruleKeyFromNetlink(rule)
+	for i := range existing {
+		r := existing[i]
+		if r.Protocol == routedVethNetlinkProtocol && ruleKeyFromNetlink(&r) == wantKey {
 			return nil
 		}
 	}
 	if err := netlink.RuleAdd(rule); err != nil {
-		return fmt.Errorf("add policy rule from %s lookup %d pref %d proto %d: %w", eipDst.String(), wanCfg.table, wanCfg.priority, routedVethNetlinkProtocol, err)
+		return fmt.Errorf("add policy rule from %s lookup %d pref %d proto %d: %w", wantKey.src, rule.Table, rule.Priority, routedVethNetlinkProtocol, err)
 	}
 	return nil
 }
 
-func cleanupStaleRoutedVethEIPs(desiredEIPs map[string]routedVethManagedEIP, activeTables map[int]bool) {
-	routedVethMu.Lock()
-	defer routedVethMu.Unlock()
-
-	for eipStr, info := range managedRoutedVethEIPs {
-		if desired, ok := desiredEIPs[eipStr]; ok && desired == info {
-			continue
-		}
-		eip := net.ParseIP(eipStr).To4()
-		if eip == nil {
-			delete(managedRoutedVethEIPs, eipStr)
-			continue
-		}
-		eipDst := &net.IPNet{IP: eip, Mask: net.CIDRMask(32, 32)}
-
-		rule := newRoutedVethEIPRule(eipDst, info.wanTable, info.priority)
-		if err := netlink.RuleDel(rule); err != nil && !isNetlinkNotExist(err) {
-			klog.Errorf("routed-veth: failed to delete rule from %s lookup %d pref %d proto %d: %v", eipDst.String(), info.wanTable, info.priority, routedVethNetlinkProtocol, err)
-		}
-
-		for _, table := range []int{0, info.wanTable} {
-			route := &netlink.Route{
-				Dst:      eipDst,
-				Table:    table,
-				Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
-			}
-			if err := netlink.RouteDel(route); err != nil && !isNetlinkNotExist(err) {
-				klog.Errorf("routed-veth: failed to delete EIP route %s in table %d proto %d: %v", eipDst.String(), table, routedVethNetlinkProtocol, err)
-			}
-		}
-
-		delete(managedRoutedVethEIPs, eipStr)
-		if !activeTables[info.wanTable] {
-			cleanupUnusedWanTable(info.wanTable)
-		}
-	}
-}
-
-func cleanupUnusedWanTable(wanTable int) {
-	filter := &netlink.Route{
-		Table:    wanTable,
-		Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
-	}
-	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_PROTOCOL)
+func cleanupStaleRoutedVethSubnetState(desiredRules map[routedVethRuleKey]*netlink.Rule, desiredRoutes map[routedVethDefaultRouteKey]*netlink.Route) {
+	rules, err := netlink.RuleList(netlink.FAMILY_V4)
 	if err != nil {
-		klog.V(4).Infof("routed-veth: list routes in unused table %d proto %d: %v", wanTable, routedVethNetlinkProtocol, err)
+		klog.Errorf("routed-veth: failed to list IPv4 policy rules for cleanup: %v", err)
+	} else {
+		for i := range rules {
+			r := rules[i]
+			if r.Protocol != routedVethNetlinkProtocol {
+				continue
+			}
+			key := ruleKeyFromNetlink(&r)
+			if _, keep := desiredRules[key]; keep {
+				continue
+			}
+			if err := netlink.RuleDel(&r); err != nil && !isNetlinkNotExist(err) {
+				klog.Errorf("routed-veth: failed to delete stale rule from %s lookup %d pref %d proto %d: %v",
+					key.src, r.Table, r.Priority, routedVethNetlinkProtocol, err)
+			}
+		}
+	}
+
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{
+		Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
+	}, netlink.RT_FILTER_PROTOCOL)
+	if err != nil {
+		klog.Errorf("routed-veth: failed to list proto %d routes for cleanup: %v", routedVethNetlinkProtocol, err)
 		return
 	}
 	for i := range routes {
 		rt := routes[i]
+		if rt.Dst != nil && rt.Dst.String() != "0.0.0.0/0" {
+			continue
+		}
+		gw := ""
+		if rt.Gw != nil {
+			gw = rt.Gw.String()
+		}
+		key := routedVethDefaultRouteKey{
+			table:   rt.Table,
+			ifindex: rt.LinkIndex,
+			gw:      gw,
+		}
+		if _, keep := desiredRoutes[key]; keep {
+			continue
+		}
 		if err := netlink.RouteDel(&rt); err != nil && !isNetlinkNotExist(err) {
-			klog.V(4).Infof("routed-veth: cleanup route %v in table %d proto %d: %v", rt.Dst, wanTable, routedVethNetlinkProtocol, err)
+			klog.Errorf("routed-veth: failed to delete stale default route in table %d proto %d: %v",
+				rt.Table, routedVethNetlinkProtocol, err)
 		}
 	}
 }
 
-func extractManagedRoutedVethEIPs(rules []netlink.Rule) map[string]routedVethManagedEIP {
-	claimed := make(map[string]routedVethManagedEIP)
-	for _, r := range rules {
-		if r.Protocol != routedVethNetlinkProtocol || r.Table <= 0 {
+func cleanupStaleRoutedVethMainRoutes(desiredMainRoutes map[routedVethMainRouteKey]struct{}) {
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{
+		Table:    unix.RT_TABLE_MAIN,
+		Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
+	}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_PROTOCOL)
+	if err != nil {
+		klog.Errorf("routed-veth: failed to list main table proto %d routes for cleanup: %v", routedVethNetlinkProtocol, err)
+		return
+	}
+	for i := range routes {
+		rt := routes[i]
+		if rt.Dst == nil || rt.Dst.IP.To4() == nil {
 			continue
 		}
-		if r.Src == nil || r.Src.IP.To4() == nil {
-			continue
-		}
-		ones, bits := r.Src.Mask.Size()
+		ones, bits := rt.Dst.Mask.Size()
 		if ones != 32 || bits != 32 {
 			continue
 		}
-		eipStr := r.Src.IP.To4().String()
-		if _, exists := claimed[eipStr]; !exists {
-			claimed[eipStr] = routedVethManagedEIP{
-				wanTable: r.Table,
-				priority: r.Priority,
-			}
+		gw := ""
+		if rt.Gw != nil {
+			gw = rt.Gw.String()
+		}
+		key := routedVethMainRouteKey{
+			dst:     rt.Dst.String(),
+			ifindex: rt.LinkIndex,
+			gw:      gw,
+		}
+		if _, keep := desiredMainRoutes[key]; keep {
+			continue
+		}
+		if err := netlink.RouteDel(&rt); err != nil && !isNetlinkNotExist(err) {
+			klog.Errorf("routed-veth: failed to delete stale main route %s proto %d: %v",
+				rt.Dst.String(), routedVethNetlinkProtocol, err)
 		}
 	}
-	return claimed
 }
 
-// bootstrapManagedRoutedVethEIPs seeds managedRoutedVethEIPs from existing kernel
-// policy rules tagged with routedVethNetlinkProtocol on daemon startup so stale
-// EIP rules/routes left before a restart are cleaned up without touching manual rules.
-func (c *Controller) bootstrapManagedRoutedVethEIPs() {
-	routedVethMu.Lock()
-	if routedVethBootstrapped {
-		routedVethMu.Unlock()
-		return
-	}
-	routedVethMu.Unlock()
-
-	rules, err := netlink.RuleList(netlink.FAMILY_V4)
-	if err != nil {
-		klog.Errorf("routed-veth: failed to list IPv4 policy rules during bootstrap on node %s: %v", c.config.NodeName, err)
-		return
-	}
-
-	claimed := extractManagedRoutedVethEIPs(rules)
-
-	routedVethMu.Lock()
-	defer routedVethMu.Unlock()
-	routedVethBootstrapped = true
-	for eipStr, info := range claimed {
-		if _, exists := managedRoutedVethEIPs[eipStr]; !exists {
-			managedRoutedVethEIPs[eipStr] = info
-		}
-	}
+func isNetlinkNotExist(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH)
 }

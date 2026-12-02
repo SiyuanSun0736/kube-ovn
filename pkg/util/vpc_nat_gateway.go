@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
+	"strconv"
 	"strings"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -140,6 +142,26 @@ func GenNatGwSelectors(selectors []string) map[string]string {
 // IsNatGwRoutedVethMode reports whether the annotations enable routed-veth external attachment mode.
 func IsNatGwRoutedVethMode(annotations map[string]string) bool {
 	return annotations[VpcNatGatewayExternalAttachmentModeAnnotation] == NatGwExternalAttachmentModeRoutedVeth
+}
+
+// IsValidRoutedVethWanTable reports whether table is a valid non-reserved IPv4 routing table ID.
+func IsValidRoutedVethWanTable(table int) bool {
+	return table > 0 && table <= math.MaxUint32 && table != 253 && table != 254 && table != 255
+}
+
+// ParseRoutedVethWanTableFromDevice derives a routing table ID from a VLAN subinterface
+// name such as "bond0.2000" -> 2000.
+func ParseRoutedVethWanTableFromDevice(device string) (int, bool) {
+	device = strings.TrimSpace(device)
+	idx := strings.LastIndex(device, ".")
+	if idx <= 0 || idx >= len(device)-1 {
+		return 0, false
+	}
+	table, err := strconv.Atoi(device[idx+1:])
+	if err != nil || !IsValidRoutedVethWanTable(table) {
+		return 0, false
+	}
+	return table, true
 }
 
 // GetNatGwReplicas returns the desired StatefulSet replica count from gw.Spec.Replicas,
