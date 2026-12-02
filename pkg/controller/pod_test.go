@@ -2178,3 +2178,76 @@ func TestNatGatewayExternalAttachmentIPAM(t *testing.T) {
 		})
 	}
 }
+
+func TestNatGatewayExternalRoutesAnnotation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		provider      string
+		nadConfig     string
+		noDefaultEIP  bool
+		wantRoutes    bool
+		wantAllocated bool
+	}{
+		{
+			name:          "ovn_provider_skips_routes",
+			provider:      "wan.default.ovn",
+			nadConfig:     `{"type":"kube-ovn"}`,
+			noDefaultEIP:  false,
+			wantRoutes:    false,
+			wantAllocated: false,
+		},
+		{
+			name:          "macvlan_with_default_eip_retains_routes",
+			provider:      "wan.default",
+			nadConfig:     `{"type":"macvlan"}`,
+			noDefaultEIP:  false,
+			wantRoutes:    true,
+			wantAllocated: false,
+		},
+		{
+			name:          "macvlan_no_default_eip_sets_allocated",
+			provider:      "wan.default",
+			nadConfig:     `{"type":"macvlan"}`,
+			noDefaultEIP:  true,
+			wantRoutes:    false,
+			wantAllocated: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lan := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "lan"}, Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider}}
+			wan := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "external"}, Spec: kubeovnv1.SubnetSpec{Provider: tc.provider, Gateway: "192.168.100.1"}}
+			nad := &nadv1.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Name: "wan", Namespace: "default"}, Spec: nadv1.NetworkAttachmentDefinitionSpec{Config: tc.nadConfig}}
+			gw := &kubeovnv1.VpcNatGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw"},
+				Spec: kubeovnv1.VpcNatGatewaySpec{
+					Namespace:       "default",
+					Subnet:          lan.Name,
+					LanIP:           "10.0.0.2",
+					ExternalSubnets: []string{wan.Name},
+					NoDefaultEIP:    tc.noDefaultEIP,
+				},
+			}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Subnets:            []*kubeovnv1.Subnet{lan, wan},
+				NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad},
+			})
+			require.NoError(t, err)
+
+			sts, err := fc.fakeController.genNatGwStatefulSet(gw, nil, 0)
+			require.NoError(t, err)
+
+			routesKey := fmt.Sprintf(util.RoutesAnnotationTemplate, tc.provider)
+			allocatedKey := fmt.Sprintf(util.AllocatedAnnotationTemplate, tc.provider)
+			if tc.wantRoutes {
+				require.Contains(t, sts.Spec.Template.Annotations[routesKey], "192.168.100.1")
+			} else {
+				require.NotContains(t, sts.Spec.Template.Annotations, routesKey)
+			}
+			if tc.wantAllocated {
+				require.Equal(t, "true", sts.Spec.Template.Annotations[allocatedKey])
+			} else {
+				require.NotContains(t, sts.Spec.Template.Annotations, allocatedKey)
+			}
+		})
+	}
+}

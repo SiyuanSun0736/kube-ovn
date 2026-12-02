@@ -49,10 +49,7 @@ func natGwTCRedirectTarget(pod *corev1.Pod, subnet *kubeovnv1.Subnet, lookup, lo
 
 	master := subnet.Annotations[util.NadMacvlanMasterAnnotation]
 	if master == "" {
-		if !util.IsOvnProvider(subnet.Spec.Provider) {
-			return TCRedirectTarget{}, fmt.Errorf("subnet %s provider %q does not support TC redirect: expected macvlan or OVS veth-pair", subnet.Name, subnet.Spec.Provider)
-		}
-		return natGwVethPairTCRedirectTarget(pod, subnet.Spec.Provider, expectedNetName, lookupByAlias)
+		return TCRedirectTarget{}, fmt.Errorf("subnet %s provider %q does not support TC redirect: expected macvlan or routed-veth", subnet.Name, subnet.Spec.Provider)
 	}
 
 	statuses, err := nadutils.GetNetworkStatus(pod)
@@ -86,50 +83,6 @@ func natGwTCRedirectTarget(pod *corev1.Pod, subnet *kubeovnv1.Subnet, lookup, lo
 		return gwRedirectTarget, nil
 	}
 	return TCRedirectTarget{}, fmt.Errorf("pod %s/%s has no network status for %s", pod.Namespace, pod.Name, expectedNetName)
-}
-
-// OVS veth-pair 只通过 CNI 写入宿主端 veth 的 ifalias 定位，不依赖 Pod IP 或宿主机路由。
-func natGwVethPairTCRedirectTarget(pod *corev1.Pod, provider, networkName string, lookupByAlias func(string) (netlink.Link, error)) (TCRedirectTarget, error) {
-	if pod.UID == "" {
-		return TCRedirectTarget{}, fmt.Errorf("pod %s/%s has no UID for veth-pair network %s", pod.Namespace, pod.Name, networkName)
-	}
-
-	// 没有 Multus network-status 时，默认使用 net1 和 Kube-OVN 分配的 MAC。
-	ifName := "net1"
-	mac := pod.Annotations[fmt.Sprintf(util.MacAddressAnnotationTemplate, provider)]
-	if statuses, err := nadutils.GetNetworkStatus(pod); err == nil {
-		for _, status := range statuses {
-			if status.Name != networkName {
-				continue
-			}
-			if status.Interface != "" {
-				ifName = status.Interface
-			}
-			if status.Mac != "" {
-				mac = status.Mac
-			}
-			break
-		}
-	}
-	podMAC, err := net.ParseMAC(mac)
-	if err != nil {
-		return TCRedirectTarget{}, fmt.Errorf("invalid MAC for pod %s/%s on network %s: %w", pod.Namespace, pod.Name, networkName, err)
-	}
-
-	alias := util.GenNatGwHostVethAlias(string(pod.UID), ifName)
-	link, err := lookupByAlias(alias)
-	if err != nil {
-		return TCRedirectTarget{}, fmt.Errorf("failed to locate host veth by alias %q for pod %s/%s (%s): %w", alias, pod.Namespace, pod.Name, networkName, err)
-	}
-	veth, ok := link.(*netlink.Veth)
-	if !ok {
-		return TCRedirectTarget{}, fmt.Errorf("link with alias %q for pod %s/%s (%s) is not a veth device", alias, pod.Namespace, pod.Name, networkName)
-	}
-	target := TCRedirectTarget{TargetIfindex: veth.Index, TargetMAC: podMAC}
-	if !validTCRedirectTarget(target) {
-		return TCRedirectTarget{}, fmt.Errorf("invalid veth-pair target for pod %s/%s (%s) with alias %q", pod.Namespace, pod.Name, networkName, alias)
-	}
-	return target, nil
 }
 
 // natGwRoutedVethTCRedirectTarget resolves the TC redirect target for a routed-veth NAT
