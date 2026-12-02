@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
@@ -22,6 +24,11 @@ import (
 )
 
 const (
+	// routedVethNetlinkProtocol is a dedicated rtnetlink protocol identifier
+	// outside standard reserved rt_protos, used to tag kernel policy rules and
+	// routes managed by routed-veth so bootstrap/cleanup never touches manual rules.
+	routedVethNetlinkProtocol = 198
+
 	// Policy rule priority constants for routed-veth WAN tables (e.g. bond0.2000..2009).
 	routedVethRulePriorityBase      = 10000
 	routedVethRulePriorityVlanBase  = 2000
@@ -116,7 +123,7 @@ func (c *Controller) reconcileNatGwRoutedVeth() {
 		return
 	}
 
-	c.bootstrapManagedRoutedVethEIPs(activeTables)
+	c.bootstrapManagedRoutedVethEIPs()
 	cleanupStaleRoutedVethEIPs(desiredEIPs, activeTables)
 }
 
@@ -375,6 +382,7 @@ func ensureRoutedVethTableRoutes(hostIfindex int, net1IP net.IP, wanIfindex int,
 		Dst:       net1Dst,
 		Scope:     netlink.SCOPE_LINK,
 		Table:     wanCfg.table,
+		Protocol:  netlink.RouteProtocol(routedVethNetlinkProtocol),
 	}
 	if err := netlink.RouteReplace(linkRoute); err != nil {
 		return fmt.Errorf("replace link route %s in table %d: %w", net1Dst.String(), wanCfg.table, err)
@@ -387,11 +395,26 @@ func ensureRoutedVethTableRoutes(hostIfindex int, net1IP net.IP, wanIfindex int,
 		Gw:        wanCfg.gateway,
 		Table:     wanCfg.table,
 		Flags:     int(netlink.FLAG_ONLINK),
+		Protocol:  netlink.RouteProtocol(routedVethNetlinkProtocol),
 	}
 	if err := netlink.RouteReplace(defaultRoute); err != nil {
 		return fmt.Errorf("replace default route via %s dev %s in table %d: %w", wanCfg.gateway.String(), wanCfg.device, wanCfg.table, err)
 	}
 	return nil
+}
+
+func newRoutedVethEIPRule(eipDst *net.IPNet, wanTable, priority int) *netlink.Rule {
+	rule := netlink.NewRule()
+	rule.Family = netlink.FAMILY_V4
+	rule.Src = eipDst
+	rule.Table = wanTable
+	rule.Priority = priority
+	rule.Protocol = routedVethNetlinkProtocol
+	return rule
+}
+
+func isNetlinkNotExist(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH)
 }
 
 func ensureRoutedVethEIPRouting(eip, net1IP net.IP, hostIfindex int, wanCfg *routedVethWanConfig) error {
@@ -402,29 +425,26 @@ func ensureRoutedVethEIPRouting(eip, net1IP net.IP, hostIfindex int, wanCfg *rou
 			Dst:       eipDst,
 			Gw:        net1IP,
 			Table:     table,
+			Protocol:  netlink.RouteProtocol(routedVethNetlinkProtocol),
 		}
 		if err := netlink.RouteReplace(route); err != nil {
 			return fmt.Errorf("replace EIP route %s via %s in table %d: %w", eipDst.String(), net1IP.String(), table, err)
 		}
 	}
 
-	rule := netlink.NewRule()
-	rule.Family = netlink.FAMILY_V4
-	rule.Src = eipDst
-	rule.Table = wanCfg.table
-	rule.Priority = wanCfg.priority
+	rule := newRoutedVethEIPRule(eipDst, wanCfg.table, wanCfg.priority)
 
 	existing, err := netlink.RuleList(netlink.FAMILY_V4)
 	if err != nil {
 		return fmt.Errorf("list IPv4 policy rules: %w", err)
 	}
 	for _, r := range existing {
-		if r.Src != nil && r.Src.String() == eipDst.String() && r.Table == wanCfg.table && r.Priority == wanCfg.priority {
+		if r.Protocol == routedVethNetlinkProtocol && r.Src != nil && r.Src.String() == eipDst.String() && r.Table == wanCfg.table && r.Priority == wanCfg.priority {
 			return nil
 		}
 	}
 	if err := netlink.RuleAdd(rule); err != nil {
-		return fmt.Errorf("add policy rule from %s lookup %d pref %d: %w", eipDst.String(), wanCfg.table, wanCfg.priority, err)
+		return fmt.Errorf("add policy rule from %s lookup %d pref %d proto %d: %w", eipDst.String(), wanCfg.table, wanCfg.priority, routedVethNetlinkProtocol, err)
 	}
 	return nil
 }
@@ -444,19 +464,19 @@ func cleanupStaleRoutedVethEIPs(desiredEIPs map[string]routedVethManagedEIP, act
 		}
 		eipDst := &net.IPNet{IP: eip, Mask: net.CIDRMask(32, 32)}
 
-		rule := netlink.NewRule()
-		rule.Family = netlink.FAMILY_V4
-		rule.Src = eipDst
-		rule.Table = info.wanTable
-		rule.Priority = info.priority
-		if err := netlink.RuleDel(rule); err != nil && !os.IsNotExist(err) {
-			klog.Errorf("routed-veth: failed to delete rule from %s lookup %d pref %d: %v", eipDst.String(), info.wanTable, info.priority, err)
+		rule := newRoutedVethEIPRule(eipDst, info.wanTable, info.priority)
+		if err := netlink.RuleDel(rule); err != nil && !isNetlinkNotExist(err) {
+			klog.Errorf("routed-veth: failed to delete rule from %s lookup %d pref %d proto %d: %v", eipDst.String(), info.wanTable, info.priority, routedVethNetlinkProtocol, err)
 		}
 
 		for _, table := range []int{0, info.wanTable} {
-			route := &netlink.Route{Dst: eipDst, Table: table}
-			if err := netlink.RouteDel(route); err != nil && !os.IsNotExist(err) {
-				klog.Errorf("routed-veth: failed to delete EIP route %s in table %d: %v", eipDst.String(), table, err)
+			route := &netlink.Route{
+				Dst:      eipDst,
+				Table:    table,
+				Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
+			}
+			if err := netlink.RouteDel(route); err != nil && !isNetlinkNotExist(err) {
+				klog.Errorf("routed-veth: failed to delete EIP route %s in table %d proto %d: %v", eipDst.String(), table, routedVethNetlinkProtocol, err)
 			}
 		}
 
@@ -469,21 +489,49 @@ func cleanupStaleRoutedVethEIPs(desiredEIPs map[string]routedVethManagedEIP, act
 
 func cleanupUnusedWanTable(wanTable int) {
 	defaultDst := &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
-	if err := netlink.RouteDel(&netlink.Route{Dst: defaultDst, Table: wanTable}); err != nil && !os.IsNotExist(err) {
-		klog.V(4).Infof("routed-veth: cleanup default route in table %d: %v", wanTable, err)
+	route := &netlink.Route{
+		Dst:      defaultDst,
+		Table:    wanTable,
+		Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
+	}
+	if err := netlink.RouteDel(route); err != nil && !isNetlinkNotExist(err) {
+		klog.V(4).Infof("routed-veth: cleanup default route in table %d proto %d: %v", wanTable, routedVethNetlinkProtocol, err)
 	}
 }
 
+func extractManagedRoutedVethEIPs(rules []netlink.Rule) map[string]routedVethManagedEIP {
+	claimed := make(map[string]routedVethManagedEIP)
+	for _, r := range rules {
+		if r.Protocol != routedVethNetlinkProtocol || r.Table <= 0 {
+			continue
+		}
+		if r.Src == nil || r.Src.IP.To4() == nil {
+			continue
+		}
+		ones, bits := r.Src.Mask.Size()
+		if ones != 32 || bits != 32 {
+			continue
+		}
+		eipStr := r.Src.IP.To4().String()
+		if _, exists := claimed[eipStr]; !exists {
+			claimed[eipStr] = routedVethManagedEIP{
+				wanTable: r.Table,
+				priority: r.Priority,
+			}
+		}
+	}
+	return claimed
+}
+
 // bootstrapManagedRoutedVethEIPs seeds managedRoutedVethEIPs from existing kernel
-// policy rules on daemon startup so stale EIP rules/routes left before a restart
-// are cleaned up.
-func (c *Controller) bootstrapManagedRoutedVethEIPs(activeTables map[int]bool) {
+// policy rules tagged with routedVethNetlinkProtocol on daemon startup so stale
+// EIP rules/routes left before a restart are cleaned up without touching manual rules.
+func (c *Controller) bootstrapManagedRoutedVethEIPs() {
 	routedVethMu.Lock()
 	if routedVethBootstrapped {
 		routedVethMu.Unlock()
 		return
 	}
-	routedVethBootstrapped = true
 	routedVethMu.Unlock()
 
 	rules, err := netlink.RuleList(netlink.FAMILY_V4)
@@ -492,29 +540,14 @@ func (c *Controller) bootstrapManagedRoutedVethEIPs(activeTables map[int]bool) {
 		return
 	}
 
+	claimed := extractManagedRoutedVethEIPs(rules)
+
 	routedVethMu.Lock()
 	defer routedVethMu.Unlock()
-	for _, r := range rules {
-		if r.Src == nil || r.Src.IP.To4() == nil {
-			continue
-		}
-		ones, bits := r.Src.Mask.Size()
-		if ones != 32 || bits != 32 {
-			continue
-		}
-		expectedPriority := r.Table
-		if expectedPriority >= 32766 {
-			expectedPriority = 10000 + (r.Table % 20000)
-		}
-		if !activeTables[r.Table] && (r.Table < 100 || r.Priority != expectedPriority) {
-			continue
-		}
-		eipStr := r.Src.IP.To4().String()
+	routedVethBootstrapped = true
+	for eipStr, info := range claimed {
 		if _, exists := managedRoutedVethEIPs[eipStr]; !exists {
-			managedRoutedVethEIPs[eipStr] = routedVethManagedEIP{
-				wanTable: r.Table,
-				priority: r.Priority,
-			}
+			managedRoutedVethEIPs[eipStr] = info
 		}
 	}
 }
