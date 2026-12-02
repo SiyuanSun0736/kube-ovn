@@ -276,6 +276,23 @@ func isVpcNatGwChanged(gw *kubeovnv1.VpcNatGateway) bool {
 	return false
 }
 
+// routedVethAnnotationsChanged reports whether any routed-veth attachment or WAN routing
+// annotations differ between the existing StatefulSet template and the newly generated one.
+func routedVethAnnotationsChanged(oldAnnots, newAnnots map[string]string) bool {
+	for _, key := range []string{
+		util.VpcNatGatewayExternalAttachmentModeAnnotation,
+		util.VpcNatGatewayTransportNetworkAnnotation,
+		util.VpcNatGatewayWanDeviceAnnotation,
+		util.VpcNatGatewayWanGatewayAnnotation,
+		util.VpcNatGatewayWanTableAnnotation,
+	} {
+		if oldAnnots[key] != newAnnots[key] {
+			return true
+		}
+	}
+	return false
+}
+
 // hairpinSNATMode is the fallback hairpin rule the gateway script has to program for VIPs that are
 // not floating IPs. On by default, which is what kube-proxy's Cluster traffic policy does: the
 // backend then needs no route of its own for the reply to come back. FIP traffic is not covered
@@ -620,7 +637,8 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 	// Handle StatefulSet update if needed
 	// WARNING: Updating the StatefulSet Pod template triggers NAT GW Pod recreation.
 	// TODO: support hot update of runtime Pod annotations directly via patch
-	if gwChanged || needRestartRecovery {
+	routedVethChanged := oldSts != nil && routedVethAnnotationsChanged(oldSts.Spec.Template.Annotations, newSts.Spec.Template.Annotations)
+	if gwChanged || needRestartRecovery || routedVethChanged {
 		podTemplateChanged := !reflect.DeepEqual(oldSts.Spec.Template, newSts.Spec.Template)
 		klog.Warningf("updating NAT gateway StatefulSet %s/%s: gateway spec changed=%t, restart recovery=%t, container restart count=%d, pod template changed=%t; a changed pod template triggers Pod recreation",
 			newSts.Namespace, newSts.Name, gwChanged, needRestartRecovery, natGwPodContainerRestartCount, podTemplateChanged)

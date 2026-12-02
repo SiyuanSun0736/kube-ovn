@@ -489,6 +489,13 @@ func TestGenNatGwPodAnnotationsRoutedVeth(t *testing.T) {
 	if _, err := GenNatGwPodAnnotations(gwMissing.Spec.Annotations, &gwMissing, "kube-system", "ext-subnet", OvnProvider, ""); err == nil {
 		t.Errorf("expected error when transport network annotation is missing")
 	}
+
+	if _, err := BuildNatGwMultusNetworks("[null]", "", "", ""); err == nil {
+		t.Errorf("expected error for null multus network entry")
+	}
+	if _, err := BuildNatGwMultusNetworks("null", "", "", ""); err == nil {
+		t.Errorf("expected error for null multus network object")
+	}
 }
 
 func TestGenNatGwBgpSpeakerContainer(t *testing.T) {

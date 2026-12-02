@@ -183,12 +183,20 @@ func ParseMultusNetworks(raw string) ([]map[string]any, error) {
 		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
 			return nil, fmt.Errorf("invalid multus networks JSON array: %w", err)
 		}
+		for i, item := range items {
+			if item == nil {
+				return nil, fmt.Errorf("multus network entry at index %d must not be null", i)
+			}
+		}
 		return items, nil
 	}
 	if strings.HasPrefix(trimmed, "{") {
 		var item map[string]any
 		if err := json.Unmarshal([]byte(trimmed), &item); err != nil {
 			return nil, fmt.Errorf("invalid multus network JSON object: %w", err)
+		}
+		if item == nil {
+			return nil, errors.New("multus network entry must not be null")
 		}
 		return []map[string]any{item}, nil
 	}

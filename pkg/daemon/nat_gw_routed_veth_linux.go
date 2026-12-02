@@ -128,11 +128,16 @@ func (c *Controller) resolveRoutedVethWanConfig(pod *corev1.Pod) (*routedVethWan
 	if err != nil || table <= 0 {
 		return nil, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanTableAnnotation, tableStr)
 	}
+	// Keep policy rule priority strictly ahead of Linux's built-in main table (32766).
+	priority := table
+	if priority >= 32766 {
+		priority = 10000 + (table % 20000)
+	}
 	return &routedVethWanConfig{
 		device:   device,
 		gateway:  gwIP,
 		table:    table,
-		priority: table,
+		priority: priority,
 	}, nil
 }
 

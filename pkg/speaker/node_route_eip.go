@@ -297,7 +297,14 @@ func (c *Controller) getLocalNatGwPod(natGwDp string) (*corev1.Pod, error) {
 			return pod, nil
 		}
 	}
-	return nil, apierrors.NewNotFound(corev1.Resource("pod"), util.GenNatGwPodName(natGwDp))
+	// Fallback to the legacy -0 pod name lookup for single-replica pods/fixtures without gateway labels.
+	defaultPodName := util.GenNatGwPodName(natGwDp)
+	if pod, getErr := c.gwPodsLister.Pods(c.config.VpcNatGwNamespace).Get(defaultPodName); getErr == nil {
+		if pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
+			return pod, nil
+		}
+	}
+	return nil, apierrors.NewNotFound(corev1.Resource("pod"), defaultPodName)
 }
 
 // hasNatGwPodOnLocalNode checks if a NAT gateway pod for this EIP is running on the local node.
