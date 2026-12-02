@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
+	"strconv"
 	"strings"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -140,6 +142,26 @@ func GenNatGwSelectors(selectors []string) map[string]string {
 // IsNatGwRoutedVethMode reports whether the annotations enable routed-veth external attachment mode.
 func IsNatGwRoutedVethMode(annotations map[string]string) bool {
 	return annotations[VpcNatGatewayExternalAttachmentModeAnnotation] == NatGwExternalAttachmentModeRoutedVeth
+}
+
+// IsValidRoutedVethWanTable reports whether table is a valid non-reserved IPv4 routing table ID.
+func IsValidRoutedVethWanTable(table int) bool {
+	return table > 0 && table <= math.MaxUint32 && table != 253 && table != 254 && table != 255
+}
+
+// ParseRoutedVethWanTableFromDevice derives a routing table ID from a VLAN subinterface
+// name such as "bond0.2000" -> 2000.
+func ParseRoutedVethWanTableFromDevice(device string) (int, bool) {
+	device = strings.TrimSpace(device)
+	idx := strings.LastIndex(device, ".")
+	if idx <= 0 || idx >= len(device)-1 {
+		return 0, false
+	}
+	table, err := strconv.Atoi(device[idx+1:])
+	if err != nil || !IsValidRoutedVethWanTable(table) {
+		return 0, false
+	}
+	return table, true
 }
 
 // GetNatGwReplicas returns the desired StatefulSet replica count from gw.Spec.Replicas,
@@ -285,13 +307,9 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 		result[k] = v
 	}
 
-	// Inherit routed-veth and multi-replica annotations from gw.Annotations if not already set in gw.Spec.Annotations
+	// Inherit routed-veth annotations from gw.Annotations if not already set in gw.Spec.Annotations
 	for _, key := range []string{
 		VpcNatGatewayExternalAttachmentModeAnnotation,
-		VpcNatGatewayTransportNetworkAnnotation,
-		VpcNatGatewayWanDeviceAnnotation,
-		VpcNatGatewayWanGatewayAnnotation,
-		VpcNatGatewayWanTableAnnotation,
 	} {
 		if _, exists := result[key]; !exists && gw.Annotations != nil {
 			if val, ok := gw.Annotations[key]; ok {
@@ -301,12 +319,8 @@ func GenNatGwPodAnnotations(userAnnotations map[string]string, gw *kubeovnv1.Vpc
 	}
 
 	if IsNatGwRoutedVethMode(result) {
-		transportNet := strings.TrimSpace(result[VpcNatGatewayTransportNetworkAnnotation])
-		if transportNet == "" {
-			return nil, fmt.Errorf("nat gateway %s enables %s mode but %s is empty",
-				gw.Name, NatGwExternalAttachmentModeRoutedVeth, VpcNatGatewayTransportNetworkAnnotation)
-		}
-		attachedNetworks, err := BuildNatGwMultusNetworks(transportNet, additionalNetworks, "", "")
+		externalNet := fmt.Sprintf("%s/%s", externalNadNamespace, externalNadName)
+		attachedNetworks, err := BuildNatGwMultusNetworks(externalNet, additionalNetworks, "", "")
 		if err != nil {
 			return nil, err
 		}
