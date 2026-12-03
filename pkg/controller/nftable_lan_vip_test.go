@@ -24,6 +24,7 @@ type lanVipFixture struct {
 	gw     *kubeovnv1.VpcNatGateway
 	svcs   []*v1.Service
 	slices []*discoveryv1.EndpointSlice
+	pods   []*v1.Pod
 }
 
 func newLanVipFixture() *lanVipFixture {
@@ -91,6 +92,7 @@ func newLanVipFixture() *lanVipFixture {
 		subnet: &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: subnetName}, Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider, Protocol: kubeovnv1.ProtocolIPv4, Vpc: vpcName, CIDRBlock: "10.0.7.0/24", Gateway: "10.0.7.1"}},
 		gw:     &kubeovnv1.VpcNatGateway{ObjectMeta: metav1.ObjectMeta{Name: gwName, UID: "lan-gw-uid"}, Spec: kubeovnv1.VpcNatGatewaySpec{Vpc: vpcName, Subnet: subnetName, LanIP: lanIP}},
 		svcs:   []*v1.Service{svcA, svcB, svcC, svcD},
+		pods:   gatewayPods(gwName, lanIP),
 		slices: []*discoveryv1.EndpointSlice{
 			slice("svc-a", "http", 8080, v1.ProtocolTCP, "10.0.7.11", "10.0.7.12"),
 			slice("svc-a", "dns", 53, v1.ProtocolUDP, "10.0.7.13"),
@@ -107,7 +109,7 @@ func newLanVipController(t *testing.T, f *lanVipFixture, enabled bool) *fakeCont
 		Subnets:        []*kubeovnv1.Subnet{f.subnet},
 		Services:       f.svcs,
 		EndpointSlices: f.slices,
-		Pods:           gatewayPods(f.gw.Name, f.gw.Spec.LanIP),
+		Pods:           f.pods,
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
@@ -187,6 +189,50 @@ func TestHandleSyncNatGwLanVipProgramsPartition(t *testing.T) {
 	require.NotEqual(t, calls[1].rules, calls[2].rules)
 	require.NoError(t, c.handleSyncNatGwLanVip(f.gw.Name))
 	require.Len(t, calls, 3, "and the identical follow-up sync is skipped again")
+}
+
+func TestNatGwLanVipBackfillSync(t *testing.T) {
+	f := newLanVipFixture()
+	f.gw.Spec.LanIP = ""
+	f.pods = gatewayPodsOnNodes(f.gw.Name, map[string]string{"node-a": "10.0.7.8", "node-b": "10.0.7.9"})
+	fc := newLanVipController(t, f, true)
+	c := fc.fakeController
+	c.addOrUpdateVpcNatGatewayQueue = newTypedRateLimitingQueue[string]("test-gateway-update", nil)
+	t.Cleanup(c.addOrUpdateVpcNatGatewayQueue.ShutDown)
+
+	programmed := map[string][]string{}
+	c.execRulesInPod = func(pod *v1.Pod, operation string, rules []string) error {
+		require.Equal(t, natGwNftLanVipSync, operation)
+		programmed[pod.Name] = rules
+		return nil
+	}
+	require.NoError(t, c.handleSyncNatGwLanVip(f.gw.Name))
+	require.Empty(t, programmed)
+
+	gw := f.gw
+	for _, pod := range f.pods {
+		updated := gw.DeepCopy()
+		ip := pod.Status.PodIP
+		updated.Spec.LanIP = ip
+		require.NoError(t, fc.fakeInformers.vpcNatGwInformer.Informer().GetIndexer().Update(updated))
+		c.enqueueUpdateVpcNatGw(gw, updated)
+		require.Equal(t, 1, c.natGwLanVipSyncQueue.Len())
+		key, _ := c.natGwLanVipSyncQueue.Get()
+		require.Equal(t, gw.Name, key)
+		require.NoError(t, c.handleSyncNatGwLanVip(key))
+		c.natGwLanVipSyncQueue.Done(key)
+		for _, replica := range f.pods {
+			require.Equal(t, []string{
+				ip + ",53,udp,clientip,300,10.0.7.13:53",
+				ip + ",80,tcp,clientip,300,10.0.7.11:8080@10.0.7.12:8080@10.0.7.21:8081",
+			}, programmed[replica.Name])
+		}
+		gw = updated
+	}
+	statusUpdate := gw.DeepCopy()
+	statusUpdate.Status.QoSPolicy = "qos"
+	c.enqueueUpdateVpcNatGw(gw, statusUpdate)
+	require.Zero(t, c.natGwLanVipSyncQueue.Len())
 }
 
 func TestHandleSyncNatGwLanVipFlagOffWipesPartition(t *testing.T) {

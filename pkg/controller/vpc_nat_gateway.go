@@ -170,6 +170,11 @@ func (c *Controller) enqueueUpdateVpcNatGw(oldObj, newObj any) {
 	if newGw.DeletionTimestamp.IsZero() {
 		klog.V(3).Infof("enqueue update vpc-nat-gw %s", key)
 		c.addOrUpdateVpcNatGatewayQueue.Add(key)
+		// A Service can be reconciled before the gateway Pods backfill the LAN IP.
+		// Wake the partition worker once its lister can see the new address.
+		if oldGw.Spec.LanIP != newGw.Spec.LanIP {
+			c.enqueueNatGwLanVipSync(key)
+		}
 	} else {
 		c.enqueueDeleteVpcNatGw(newGw)
 	}
