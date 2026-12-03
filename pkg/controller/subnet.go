@@ -594,7 +594,7 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 			return err
 		}
 
-		// For non-OVN subnets with macvlan NAD, set the macvlan master annotation
+		// For non-OVN subnets, sync macvlan/ptp NAD type labels and macvlan master annotation
 		if err = c.syncNadMacvlanMasterAnnotation(subnet); err != nil {
 			// Return error to retry - NAD might not be created yet
 			klog.Error(err)
@@ -3203,9 +3203,8 @@ func (c *Controller) handleMcastQuerierChange(subnet *kubeovnv1.Subnet) error {
 	return nil
 }
 
-// syncNadMacvlanMasterAnnotation checks if the subnet's provider NAD is macvlan type,
-// and if so, sets the NadMacvlanMasterAnnotation with the master interface name.
-// This annotation is used by daemon for node-local EIP access feature.
+// syncNadMacvlanMasterAnnotation inspects the subnet's provider NAD and keeps external NAD
+// type labels (nad-macvlan-type / nad-ptp-type) and nad-macvlan-master in sync on the subnet.
 func (c *Controller) syncNadMacvlanMasterAnnotation(subnet *kubeovnv1.Subnet) error {
 	provider := subnet.Spec.Provider
 	if provider == "" || provider == util.OvnProvider {
@@ -3227,61 +3226,69 @@ func (c *Controller) syncNadMacvlanMasterAnnotation(subnet *kubeovnv1.Subnet) er
 		return err
 	}
 
-	// Parse NAD config to check if it's macvlan type
-	var netConf struct {
+	type nadPluginConf struct {
 		Type   string `json:"type"`
 		Master string `json:"master"`
 	}
-	if err := json.Unmarshal([]byte(nad.Spec.Config), &netConf); err != nil {
+	var rawConf struct {
+		nadPluginConf
+		Plugins []nadPluginConf `json:"plugins"`
+	}
+	if err := json.Unmarshal([]byte(nad.Spec.Config), &rawConf); err != nil {
 		// Malformed JSON is a configuration error, not a transient error.
 		// Retrying won't fix it - user needs to fix the NAD config.
 		// Log error and return nil to avoid infinite retry loop.
 		klog.Errorf("failed to parse NAD %s/%s config for subnet %s (not retrying): %v", nadNamespace, nadName, subnet.Name, err)
 		return nil
 	}
+	primary := rawConf.nadPluginConf
+	if primary.Type == "" && len(rawConf.Plugins) > 0 {
+		primary = rawConf.Plugins[0]
+	}
 
-	if netConf.Type != "macvlan" {
-		// If NAD is not macvlan type, remove the annotation and label if they exist
-		if _, ok := subnet.Annotations[util.NadMacvlanMasterAnnotation]; ok {
-			patch := util.KVPatch{util.NadMacvlanMasterAnnotation: nil}
+	wantMacvlan := primary.Type == "macvlan"
+	wantPtp := primary.Type == "ptp"
+
+	if wantMacvlan {
+		if subnet.Annotations[util.NadMacvlanMasterAnnotation] != primary.Master {
+			patch := util.KVPatch{util.NadMacvlanMasterAnnotation: primary.Master}
 			if err := util.PatchAnnotations(c.config.KubeOvnClient.KubeovnV1().Subnets(), subnet.Name, patch); err != nil {
-				err = fmt.Errorf("failed to remove annotation from subnet %s: %w", subnet.Name, err)
+				err = fmt.Errorf("failed to patch subnet %s annotation: %w", subnet.Name, err)
 				klog.Error(err)
 				return err
 			}
-			klog.Infof("removed subnet %s annotation %s", subnet.Name, util.NadMacvlanMasterAnnotation)
+			klog.Infof("set subnet %s annotation %s=%s", subnet.Name, util.NadMacvlanMasterAnnotation, primary.Master)
 		}
-		if subnet.Labels[util.NadMacvlanTypeLabel] != "" {
-			patch := util.KVPatch{util.NadMacvlanTypeLabel: nil}
-			if err := util.PatchLabels(c.config.KubeOvnClient.KubeovnV1().Subnets(), subnet.Name, patch); err != nil {
-				err = fmt.Errorf("failed to remove label from subnet %s: %w", subnet.Name, err)
-				klog.Error(err)
-				return err
-			}
-			klog.Infof("removed subnet %s label %s", subnet.Name, util.NadMacvlanTypeLabel)
+	} else if _, hasMaster := subnet.Annotations[util.NadMacvlanMasterAnnotation]; hasMaster {
+		patch := util.KVPatch{util.NadMacvlanMasterAnnotation: nil}
+		if err := util.PatchAnnotations(c.config.KubeOvnClient.KubeovnV1().Subnets(), subnet.Name, patch); err != nil {
+			err = fmt.Errorf("failed to remove annotation from subnet %s: %w", subnet.Name, err)
+			klog.Error(err)
+			return err
 		}
-		return nil
+		klog.Infof("removed subnet %s annotation %s", subnet.Name, util.NadMacvlanMasterAnnotation)
 	}
 
-	// Update annotation if master interface changed
-	if subnet.Annotations[util.NadMacvlanMasterAnnotation] != netConf.Master {
-		patch := util.KVPatch{util.NadMacvlanMasterAnnotation: netConf.Master}
-		if err := util.PatchAnnotations(c.config.KubeOvnClient.KubeovnV1().Subnets(), subnet.Name, patch); err != nil {
-			err = fmt.Errorf("failed to patch subnet %s annotation: %w", subnet.Name, err)
-			klog.Error(err)
-			return err
+	labelPatch := util.KVPatch{}
+	addBoolLabelPatch := func(key string, want bool) {
+		if want {
+			if subnet.Labels[key] != "true" {
+				labelPatch[key] = "true"
+			}
+		} else if subnet.Labels[key] != "" {
+			labelPatch[key] = nil
 		}
-		klog.Infof("set subnet %s annotation %s=%s", subnet.Name, util.NadMacvlanMasterAnnotation, netConf.Master)
 	}
-	// Ensure label is set for efficient filtering
-	if subnet.Labels[util.NadMacvlanTypeLabel] != "true" {
-		patch := util.KVPatch{util.NadMacvlanTypeLabel: "true"}
-		if err := util.PatchLabels(c.config.KubeOvnClient.KubeovnV1().Subnets(), subnet.Name, patch); err != nil {
-			err = fmt.Errorf("failed to patch subnet %s label: %w", subnet.Name, err)
+	addBoolLabelPatch(util.NadMacvlanTypeLabel, wantMacvlan)
+	addBoolLabelPatch(util.NadPtpTypeLabel, wantPtp)
+
+	if len(labelPatch) > 0 {
+		if err := util.PatchLabels(c.config.KubeOvnClient.KubeovnV1().Subnets(), subnet.Name, labelPatch); err != nil {
+			err = fmt.Errorf("failed to patch subnet %s labels: %w", subnet.Name, err)
 			klog.Error(err)
 			return err
 		}
-		klog.Infof("set subnet %s label %s=true", subnet.Name, util.NadMacvlanTypeLabel)
+		klog.Infof("synced subnet %s external NAD type labels %v", subnet.Name, labelPatch)
 	}
 	return nil
 }

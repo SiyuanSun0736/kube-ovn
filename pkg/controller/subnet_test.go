@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -820,6 +821,87 @@ func Test_isOvnSubnet(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, isOvnSubnet(tc.subnet))
+		})
+	}
+}
+
+func TestSyncNadMacvlanMasterAnnotation(t *testing.T) {
+	tests := []struct {
+		name               string
+		nadConfig          string
+		initialLabels      map[string]string
+		initialAnnotations map[string]string
+		wantMasterAnnot    string
+		wantMacvlanLabel   string
+		wantPtpLabel       string
+	}{
+		{
+			name:             "macvlan NAD sets master annotation and macvlan label, clears ptp label",
+			nadConfig:        `{"cniVersion":"0.3.1","type":"macvlan","master":"bond0.2002"}`,
+			initialLabels:    map[string]string{util.NadPtpTypeLabel: "true"},
+			wantMasterAnnot:  "bond0.2002",
+			wantMacvlanLabel: "true",
+			wantPtpLabel:     "",
+		},
+		{
+			name:               "ptp NAD sets ptp label and clears macvlan metadata",
+			nadConfig:          `{"cniVersion":"0.4.0","type":"ptp"}`,
+			initialLabels:      map[string]string{util.NadMacvlanTypeLabel: "true"},
+			initialAnnotations: map[string]string{util.NadMacvlanMasterAnnotation: "bond0.2002"},
+			wantMasterAnnot:    "",
+			wantMacvlanLabel:   "",
+			wantPtpLabel:       "true",
+		},
+		{
+			name:             "conflist ptp NAD sets ptp label",
+			nadConfig:        `{"cniVersion":"0.4.0","plugins":[{"type":"ptp"}]}`,
+			wantMasterAnnot:  "",
+			wantMacvlanLabel: "",
+			wantPtpLabel:     "true",
+		},
+		{
+			name:               "non-macvlan non-ptp NAD clears both macvlan and ptp metadata",
+			nadConfig:          `{"cniVersion":"0.4.0","type":"bridge"}`,
+			initialLabels:      map[string]string{util.NadMacvlanTypeLabel: "true", util.NadPtpTypeLabel: "true"},
+			initialAnnotations: map[string]string{util.NadMacvlanMasterAnnotation: "bond0.2002"},
+			wantMasterAnnot:    "",
+			wantMacvlanLabel:   "",
+			wantPtpLabel:       "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			nad := &nadv1.NetworkAttachmentDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: "ext-nad", Namespace: "kube-system"},
+				Spec:       nadv1.NetworkAttachmentDefinitionSpec{Config: tc.nadConfig},
+			}
+			subnet := &kubeovnv1.Subnet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "ext-subnet",
+					Labels:      tc.initialLabels,
+					Annotations: tc.initialAnnotations,
+				},
+				Spec: kubeovnv1.SubnetSpec{
+					Provider:  "ext-nad.kube-system",
+					CIDRBlock: "198.51.100.0/24",
+					Gateway:   "198.51.100.1",
+				},
+			}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Subnets:            []*kubeovnv1.Subnet{subnet},
+				NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{nad},
+			})
+			require.NoError(t, err)
+
+			require.NoError(t, fc.fakeController.syncNadMacvlanMasterAnnotation(subnet))
+
+			updated, err := fc.fakeController.config.KubeOvnClient.KubeovnV1().Subnets().Get(
+				context.Background(), subnet.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantMasterAnnot, updated.Annotations[util.NadMacvlanMasterAnnotation])
+			require.Equal(t, tc.wantMacvlanLabel, updated.Labels[util.NadMacvlanTypeLabel])
+			require.Equal(t, tc.wantPtpLabel, updated.Labels[util.NadPtpTypeLabel])
 		})
 	}
 }

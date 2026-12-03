@@ -76,10 +76,10 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 		return
 	}
 	subnets, err := c.subnetsLister.List(labels.SelectorFromSet(labels.Set{
-		util.NadMacvlanTypeLabel: "true",
+		util.NadPtpTypeLabel: "true",
 	}))
 	if err != nil {
-		klog.Errorf("routed-veth: failed to list subnets on node %s: %v", c.config.NodeName, err)
+		klog.Errorf("routed-veth: failed to list ptp subnets on node %s: %v", c.config.NodeName, err)
 		return
 	}
 	sort.Slice(subnets, func(i, j int) bool {
@@ -92,7 +92,7 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 	hadTransientError := false
 
 	for _, subnet := range subnets {
-		cfg, managed, err := resolveMacvlanSubnetRoutedVethConfig(subnet)
+		cfg, managed, err := resolvePtpSubnetRoutedVethConfig(subnet)
 		if err != nil {
 			klog.Errorf("routed-veth: invalid config for subnet %s on node %s: %v", subnet.Name, c.config.NodeName, err)
 			continue
@@ -232,11 +232,14 @@ func (c *Controller) reconcileRoutedVethPods() {
 	cleanupStaleRoutedVethMainRoutes(desiredMainRoutes)
 }
 
-func resolveMacvlanSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVethSubnetConfig, bool, error) {
+func resolvePtpSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVethSubnetConfig, bool, error) {
 	if subnet == nil {
 		return nil, false, nil
 	}
-	device := strings.TrimSpace(subnet.Annotations[util.NadMacvlanMasterAnnotation])
+	if subnet.Labels[util.NadMacvlanTypeLabel] == "true" {
+		return nil, false, nil
+	}
+	device := strings.TrimSpace(subnet.Annotations[util.VpcNatGatewayWanDeviceAnnotation])
 	if device == "" {
 		return nil, false, nil
 	}
@@ -245,24 +248,13 @@ func resolveMacvlanSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVeth
 	if err != nil {
 		return nil, false, nil
 	}
-	gwIP := extractIPv4Gateway(subnet.Spec.Gateway)
-	if gwIP == nil {
-		return nil, true, fmt.Errorf("invalid IPv4 gateway %q", subnet.Spec.Gateway)
+	gwIP, err := resolveRoutedVethWanGateway(subnet)
+	if err != nil {
+		return nil, true, err
 	}
-
-	var table int
-	if tableStr := strings.TrimSpace(subnet.Annotations[util.VpcNatGatewayWanTableAnnotation]); tableStr != "" {
-		parsed, err := strconv.Atoi(tableStr)
-		if err != nil || !util.IsValidRoutedVethWanTable(parsed) {
-			return nil, true, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanTableAnnotation, tableStr)
-		}
-		table = parsed
-	} else {
-		parsed, ok := util.ParseRoutedVethWanTableFromDevice(device)
-		if !ok {
-			return nil, false, nil
-		}
-		table = parsed
+	table, err := resolveRoutedVethWanTable(subnet, device)
+	if err != nil {
+		return nil, true, err
 	}
 
 	return &routedVethSubnetConfig{
@@ -273,6 +265,39 @@ func resolveMacvlanSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVeth
 		table:      table,
 		priority:   routedVethRulePriority(table),
 	}, true, nil
+}
+
+func resolveRoutedVethWanGateway(subnet *kubeovnv1.Subnet) (net.IP, error) {
+	if raw := strings.TrimSpace(subnet.Annotations[util.VpcNatGatewayWanGatewayAnnotation]); raw != "" {
+		ip := net.ParseIP(raw).To4()
+		if ip == nil {
+			return nil, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanGatewayAnnotation, raw)
+		}
+		return ip, nil
+	}
+	if strings.TrimSpace(subnet.Spec.Gateway) == "" {
+		return nil, errors.New("missing IPv4 gateway")
+	}
+	ip := extractIPv4Gateway(subnet.Spec.Gateway)
+	if ip == nil {
+		return nil, fmt.Errorf("invalid IPv4 gateway %q", subnet.Spec.Gateway)
+	}
+	return ip, nil
+}
+
+func resolveRoutedVethWanTable(subnet *kubeovnv1.Subnet, device string) (int, error) {
+	if tableStr := strings.TrimSpace(subnet.Annotations[util.VpcNatGatewayWanTableAnnotation]); tableStr != "" {
+		parsed, err := strconv.Atoi(tableStr)
+		if err != nil || !util.IsValidRoutedVethWanTable(parsed) {
+			return 0, fmt.Errorf("invalid %s=%q", util.VpcNatGatewayWanTableAnnotation, tableStr)
+		}
+		return parsed, nil
+	}
+	parsed, ok := util.ParseRoutedVethWanTableFromDevice(device)
+	if !ok {
+		return 0, fmt.Errorf("cannot derive WAN routing table from device %q; set %s explicitly", device, util.VpcNatGatewayWanTableAnnotation)
+	}
+	return parsed, nil
 }
 
 func extractIPv4CIDR(cidrBlock string) (*net.IPNet, error) {
