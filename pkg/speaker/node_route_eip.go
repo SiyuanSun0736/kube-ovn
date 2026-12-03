@@ -63,6 +63,23 @@ func (c *Controller) initNodeRouteEIPMode() {
 		)
 	}
 
+	// Coalesce Pod transitions on a reserved queue key. A full reconcile also
+	// accounts for Service advertisements sharing an EIP prefix.
+	pods := c.gwPodsInformerFactory.Core().V1().Pods().Informer()
+	_, _ = pods.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    c.enqueueNatGwPod,
+		DeleteFunc: c.enqueueNatGwPod,
+		UpdateFunc: func(oldObj, newObj any) {
+			oldPod := oldObj.(*corev1.Pod)
+			newPod := newObj.(*corev1.Pod)
+			if oldPod.UID != newPod.UID || oldPod.Status.Phase != newPod.Status.Phase ||
+				!oldPod.DeletionTimestamp.Equal(newPod.DeletionTimestamp) ||
+				oldPod.Annotations[util.VpcNatGatewayInitAnnotation] != newPod.Annotations[util.VpcNatGatewayInitAnnotation] {
+				c.enqueueNatGwPod(oldPod)
+				c.enqueueNatGwPod(newPod)
+			}
+		},
+	})
 	// Register EIP event handlers for node route mode
 	eipInformer := c.kubeovnInformerFactory.Kubeovn().V1().IptablesEIPs().Informer()
 	_, _ = eipInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -70,6 +87,18 @@ func (c *Controller) initNodeRouteEIPMode() {
 		UpdateFunc: c.enqueueUpdateNodeRouteEIP,
 		DeleteFunc: c.enqueueDeleteNodeRouteEIP,
 	})
+}
+
+const natGwPodSyncKey = "/local-nat-gw-pods"
+
+func (c *Controller) enqueueNatGwPod(obj any) {
+	if tomb, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tomb.Obj
+	}
+	pod, ok := obj.(*corev1.Pod)
+	if ok && pod.Spec.NodeName == c.config.NodeName && pod.Labels[util.VpcNatGatewayLabel] == "true" && pod.Annotations[util.NatGwDrainAnnotation] == "true" {
+		c.eipQueue.Add(natGwPodSyncKey)
+	}
 }
 
 // enqueueAddNodeRouteEIP handles add events for IptablesEIP in node route mode.
@@ -135,6 +164,8 @@ func (c *Controller) enqueueDeleteNodeRouteEIP(obj any) {
 	}
 
 	klog.V(3).Infof("withdrawing routes for deleted iptables-eip %s", eip.Name)
+	c.nodeRouteMu.Lock()
+	defer c.nodeRouteMu.Unlock()
 	c.withdrawEIPRoutes(eip)
 }
 
@@ -147,19 +178,17 @@ func (c *Controller) withdrawEIPRoutes(eip *kubeovnv1.IptablesEIP) {
 		if ip == "" {
 			continue
 		}
+		if c.isRouteAnnounced(ip) {
+			if err := c.delRoute(ip); err != nil {
+				klog.Errorf("failed to withdraw BGP route for EIP %s (%s): %v", eip.Name, ip, err)
+				continue
+			}
+			withdrawn = append(withdrawn, ip)
+		}
 		if c.config.EnableTcBpfRedirect {
 			if err := c.tcManager.DeleteEIP(net.ParseIP(ip)); err != nil {
 				klog.Errorf("failed to delete EIP %s (%s) from TC BPF map: %v", eip.Name, ip, err)
 			}
-		}
-		if !c.isRouteAnnounced(ip) {
-			klog.V(3).Infof("BGP route for EIP %s not announced, skipping withdraw", ip)
-			continue
-		}
-		if err := c.delRoute(ip); err != nil {
-			klog.Errorf("failed to withdraw BGP route for EIP %s (%s): %v", eip.Name, ip, err)
-		} else {
-			withdrawn = append(withdrawn, ip)
 		}
 	}
 
@@ -200,6 +229,11 @@ func (c *Controller) processNextNodeRouteEIPItem() bool {
 // It checks if the associated vpc-nat-gw pod runs on the local node and
 // announces the EIP via BGP if so, or withdraws it if conditions are not met.
 func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
+	if eipName == natGwPodSyncKey {
+		return c.syncNodeRouteEIPs()
+	}
+	c.nodeRouteMu.Lock()
+	defer c.nodeRouteMu.Unlock()
 	klog.V(3).Infof("handling add/update iptables-eip %s in node route mode", eipName)
 
 	eip, err := c.eipLister.Get(eipName)
@@ -224,7 +258,15 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 	}
 
 	// Check if the NAT gateway pod is running on the local node
-	if !c.hasNatGwPodOnLocalNode(eip) {
+	member, lookupErr := c.localNatGwMember(eip.Spec.NatGwDp)
+	if lookupErr != nil && !apierrors.IsNotFound(lookupErr) {
+		return fmt.Errorf("lookup NAT gateway %s on node %s for EIP %s: %w", eip.Spec.NatGwDp, c.config.NodeName, eip.Name, lookupErr)
+	}
+	if util.IsNatGwDraining(member) {
+		// Preserve the live local TC target, but no longer contribute a BGP path.
+		return c.syncNodeRouteEIPsLocked()
+	}
+	if member == nil {
 		klog.V(3).Infof("NAT GW pod for iptables-eip %s not on local node %s, withdrawing routes",
 			eipName, c.config.NodeName)
 		// Withdraw any existing routes for this EIP (in case pod moved to another node)
@@ -232,6 +274,9 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 		return nil
 	}
 
+	if !natGwMemberInitialized(member) {
+		return c.syncNodeRouteEIPsLocked()
+	}
 	// Announce routes only if not already announced (idempotent)
 	var errs []error
 	var eipRedirectTarget *TCRedirectTarget
@@ -281,8 +326,17 @@ func (c *Controller) handleAddOrUpdateNodeRouteEIP(eipName string) error {
 // getLocalNatGwPod returns the Running, non-terminating NAT gateway pod for natGwDp
 // scheduled on the local node, supporting both single-replica (-0) and multi-replica gateways.
 func (c *Controller) getLocalNatGwPod(natGwDp string) (*corev1.Pod, error) {
+	pod, err := c.localNatGwMember(natGwDp)
+	if err == nil && isPodDeleting(pod) {
+		return nil, apierrors.NewNotFound(corev1.Resource("pod"), natGwDp)
+	}
+	return pod, err
+}
+
+// Prefer an active local replica to a draining replica on the same node.
+func (c *Controller) localNatGwMember(natGwDp string) (*corev1.Pod, error) {
 	if natGwDp == "" {
-		return nil, errors.New("empty NatGwDp name")
+		return nil, apierrors.NewNotFound(corev1.Resource("pod"), natGwDp)
 	}
 	selector := labels.Set{
 		"app":                   util.GenNatGwName(natGwDp),
@@ -292,7 +346,11 @@ func (c *Controller) getLocalNatGwPod(natGwDp string) (*corev1.Pod, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to list NAT GW pods for %s: %w", natGwDp, err)
 	}
+	var draining *corev1.Pod
 	for _, pod := range pods {
+		if pod.Spec.NodeName == c.config.NodeName && util.IsNatGwDraining(pod) {
+			draining = pod
+		}
 		if pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
 			return pod, nil
 		}
@@ -304,22 +362,10 @@ func (c *Controller) getLocalNatGwPod(natGwDp string) (*corev1.Pod, error) {
 			return pod, nil
 		}
 	}
+	if draining != nil {
+		return draining, nil
+	}
 	return nil, apierrors.NewNotFound(corev1.Resource("pod"), defaultPodName)
-}
-
-// hasNatGwPodOnLocalNode checks if a NAT gateway pod for this EIP is running on the local node.
-func (c *Controller) hasNatGwPodOnLocalNode(eip *kubeovnv1.IptablesEIP) bool {
-	if eip.Spec.NatGwDp == "" {
-		klog.Errorf("iptables-eip %s has empty NatGwDp field", eip.Name)
-		return false
-	}
-
-	pod, err := c.getLocalNatGwPod(eip.Spec.NatGwDp)
-	if err != nil {
-		klog.V(3).Infof("no active local NAT GW pod for %s on node %s: %v", eip.Spec.NatGwDp, c.config.NodeName, err)
-		return false
-	}
-	return pod != nil
 }
 
 // resolveEipRedirectTarget 解析当前 EIP 在本地网关 Pod 的重定向直通目标。
@@ -339,7 +385,7 @@ func (c *Controller) resolveEipRedirectTarget(eip *kubeovnv1.IptablesEIP) (*TCRe
 		c.gwTargetCacheMu.Lock()
 		delete(c.gwTargetCache, eip.Spec.NatGwDp)
 		c.gwTargetCacheMu.Unlock()
-		return nil, false, err
+		return nil, false, nil
 	}
 	podName := pod.Name
 
@@ -387,6 +433,17 @@ func (c *Controller) resolveEipRedirectTarget(eip *kubeovnv1.IptablesEIP) (*TCRe
 // merged into the expected set so that node-route-eip mode and Service VIP announcements
 // can operate concurrently on the same speaker instance.
 func (c *Controller) syncNodeRouteEIPs() error {
+	c.nodeRouteMu.Lock()
+	defer c.nodeRouteMu.Unlock()
+	return c.syncNodeRouteEIPsLocked()
+}
+
+func natGwMemberInitialized(pod *corev1.Pod) bool {
+	return pod.Annotations[util.NatGwDrainAnnotation] != "true" || pod.Annotations[util.VpcNatGatewayInitAnnotation] == "true"
+}
+
+func (c *Controller) syncNodeRouteEIPsLocked() error {
+	var gatedPrefixes []string
 	expectedPrefixes := make(prefixMap)
 	expectedEipTargets := make(map[string]TCRedirectTarget)
 	var retainedEIPs []string
@@ -411,7 +468,19 @@ func (c *Controller) syncNodeRouteEIPs() error {
 		}
 
 		// Only announce EIPs for local NAT gateway pods
-		if !c.hasNatGwPodOnLocalNode(eip) {
+		member, lookupErr := c.localNatGwMember(eip.Spec.NatGwDp)
+		if lookupErr != nil && !apierrors.IsNotFound(lookupErr) {
+			return fmt.Errorf("lookup NAT gateway %s on node %s for EIP %s: %w", eip.Spec.NatGwDp, c.config.NodeName, eip.Name, lookupErr)
+		}
+		if util.IsNatGwDraining(member) {
+			for _, ip := range []string{eip.Spec.V4ip, eip.Spec.V6ip} {
+				if ip != "" {
+					retainedEIPs = append(retainedEIPs, ip)
+				}
+			}
+			continue
+		}
+		if member == nil || !natGwMemberInitialized(member) {
 			continue
 		}
 
@@ -434,7 +503,13 @@ func (c *Controller) syncNodeRouteEIPs() error {
 
 		for _, ip := range []string{eip.Spec.V4ip, eip.Spec.V6ip} {
 			if ip != "" {
-				addExpectedPrefix(ip, expectedPrefixes)
+				if member.Annotations[util.NatGwDrainAnnotation] == "true" && c.config.EnableTcBpfRedirect {
+					if eipRedirectTarget != nil && validTCRedirectTarget(*eipRedirectTarget) {
+						gatedPrefixes = append(gatedPrefixes, ip)
+					}
+				} else {
+					addExpectedPrefix(ip, expectedPrefixes)
+				}
 				if eipRedirectTarget != nil {
 					expectedEipTargets[ip] = *eipRedirectTarget
 				} else if retainStale {
@@ -448,6 +523,11 @@ func (c *Controller) syncNodeRouteEIPs() error {
 		err := c.tcManager.Attach(c.config.TcBpfInterface)
 		if err == nil {
 			err = c.tcManager.SyncEIPs(expectedEipTargets, retainedEIPs...)
+		}
+		for _, ip := range gatedPrefixes {
+			if err == nil || c.isRouteAnnounced(ip) {
+				addExpectedPrefix(ip, expectedPrefixes)
+			}
 		}
 		if err != nil {
 			// TC eBPF 挂载或同步失败时不应撤销 BGP 路由；降级回退到宿主机内核协议栈以优先保障服务连续性

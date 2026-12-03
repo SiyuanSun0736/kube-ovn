@@ -244,8 +244,8 @@ func TestHasNatGwPodOnLocalNode(t *testing.T) {
 				gwPodsLister: &fakePodLister{pods: tt.pods, namespace: tt.namespace},
 			}
 
-			result := c.hasNatGwPodOnLocalNode(tt.eip)
-			assert.Equal(t, tt.wantResult, result)
+			pod, err := c.getLocalNatGwPod(tt.eip.Spec.NatGwDp)
+			assert.Equal(t, tt.wantResult, pod != nil && err == nil)
 		})
 	}
 }

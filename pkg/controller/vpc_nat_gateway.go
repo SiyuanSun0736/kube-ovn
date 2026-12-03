@@ -283,6 +283,7 @@ func isVpcNatGwChanged(gw *kubeovnv1.VpcNatGateway) bool {
 func routedVethAnnotationsChanged(oldAnnots, newAnnots map[string]string) bool {
 	for _, key := range []string{
 		util.VpcNatGatewayExternalAttachmentModeAnnotation,
+		util.NatGwDrainAnnotation,
 	} {
 		if oldAnnots[key] != newAnnots[key] {
 			return true
@@ -1684,6 +1685,17 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway, oldSts *v1
 				Type: v1.RollingUpdateStatefulSetStrategyType,
 			},
 		},
+	}
+
+	// Keep the netns alive during withdrawal. A bounded preStop is deliberate:
+	// a disconnected speaker or failed node must never strand Pod deletion.
+	delete(templateAnnotations, util.NatGwDrainAnnotation)
+	if isRoutedVeth && *sts.Spec.Replicas > 1 && !gw.Spec.BgpSpeaker.Enabled {
+		templateAnnotations[util.NatGwDrainAnnotation] = "true"
+		sts.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To(int64(20))
+		sts.Spec.Template.Spec.Containers[0].Lifecycle.PreStop = &corev1.LifecycleHandler{
+			Exec: &corev1.ExecAction{Command: []string{"sleep", "15"}},
+		}
 	}
 
 	// BGP speaker is enabled on this instance, add a BGP speaker to the statefulset

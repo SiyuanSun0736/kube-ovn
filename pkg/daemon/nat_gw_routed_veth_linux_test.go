@@ -235,3 +235,53 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 	})
 	require.NoError(t, err)
 }
+
+func TestDrainingNatGwRetainsOnlyItsOwnRoutes(t *testing.T) {
+	testNS, err := testutils.NewNS()
+	if isNetnsPermissionErr(err) {
+		t.Skipf("isolated netns unavailable: %v", err)
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = testNS.Close(); _ = testutils.UnmountNS(testNS) })
+	require.NoError(t, testNS.Do(func(_ ns.NetNS) error {
+		const keep = "192.0.2.11"
+		const stale = "192.0.2.12"
+		alias := util.GenNatGwHostVethAlias("old-uid", util.NatGwExternalInterface)
+		link := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "drain0"}, PeerName: "drain1"}
+		if err := netlink.LinkAdd(link); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetAlias(link, alias); err != nil {
+			return err
+		}
+		peer, err := netlink.LinkByName("drain1")
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(peer); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(link); err != nil {
+			return err
+		}
+		for _, ip := range []string{keep, stale} {
+			r := netlink.Route{Dst: &net.IPNet{IP: net.ParseIP(ip).To4(), Mask: net.CIDRMask(32, 32)}, LinkIndex: link.Index, Table: unix.RT_TABLE_MAIN, Protocol: routedVethNetlinkProtocol, Scope: netlink.SCOPE_LINK}
+			if err := netlink.RouteAdd(&r); err != nil {
+				return err
+			}
+		}
+		list := func() []netlink.Route {
+			routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_MAIN, Protocol: routedVethNetlinkProtocol}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_PROTOCOL)
+			require.NoError(t, err)
+			return routes
+		}
+		require.Len(t, list(), 2)
+		cleanupStaleRoutedVethMainRoutes(nil, map[string]map[string]bool{alias: {keep: true}, "other-uid": {stale: true}})
+		routes := list()
+		require.Len(t, routes, 1)
+		require.Equal(t, keep+"/32", routes[0].Dst.String())
+		cleanupStaleRoutedVethMainRoutes(nil, nil)
+		require.Empty(t, list())
+		return nil
+	}))
+}

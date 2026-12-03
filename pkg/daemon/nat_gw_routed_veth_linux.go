@@ -197,9 +197,20 @@ func (c *Controller) reconcileRoutedVethPods() {
 	}
 
 	desiredMainRoutes := make(map[routedVethMainRouteKey]struct{})
+	// A draining Pod must not write routes over its replacement. Protect only
+	// already-installed EIP routes on the old Pod UID's host veth.
+	drainingRoutes := make(map[string]map[string]bool)
 	hadTransientError := false
 
 	for _, pod := range pods {
+		if pod.Spec.NodeName == c.config.NodeName && util.IsNatGwDraining(pod) {
+			ips := make(map[string]bool)
+			for _, ip := range eipsByGw[pod.Labels[util.VpcNatGatewayNameLabel]] {
+				ips[ip] = true
+			}
+			drainingRoutes[util.GenNatGwHostVethAlias(string(pod.UID), util.NatGwExternalInterface)] = ips
+			continue
+		}
 		if pod.Spec.NodeName != c.config.NodeName || pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
 			continue
 		}
@@ -229,7 +240,7 @@ func (c *Controller) reconcileRoutedVethPods() {
 		return
 	}
 
-	cleanupStaleRoutedVethMainRoutes(desiredMainRoutes)
+	cleanupStaleRoutedVethMainRoutes(desiredMainRoutes, drainingRoutes)
 }
 
 func resolveMacvlanSubnetRoutedVethConfig(subnet *kubeovnv1.Subnet) (*routedVethSubnetConfig, bool, error) {
@@ -667,7 +678,7 @@ func cleanupStaleRoutedVethSubnetState(desiredRules map[routedVethRuleKey]*netli
 	}
 }
 
-func cleanupStaleRoutedVethMainRoutes(desiredMainRoutes map[routedVethMainRouteKey]struct{}) {
+func cleanupStaleRoutedVethMainRoutes(desiredMainRoutes map[routedVethMainRouteKey]struct{}, drainingRoutes map[string]map[string]bool) {
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{
 		Table:    unix.RT_TABLE_MAIN,
 		Protocol: netlink.RouteProtocol(routedVethNetlinkProtocol),
@@ -696,6 +707,16 @@ func cleanupStaleRoutedVethMainRoutes(desiredMainRoutes map[routedVethMainRouteK
 		}
 		if _, keep := desiredMainRoutes[key]; keep {
 			continue
+		}
+		if len(drainingRoutes) != 0 {
+			link, err := netlink.LinkByIndex(rt.LinkIndex)
+			if err != nil {
+				klog.Errorf("routed-veth: cannot verify draining veth %d for route %s: %v", rt.LinkIndex, rt.Dst, err)
+				continue
+			}
+			if drainingRoutes[link.Attrs().Alias][rt.Dst.IP.String()] {
+				continue
+			}
 		}
 		if err := netlink.RouteDel(&rt); err != nil && !isNetlinkNotExist(err) {
 			klog.Errorf("routed-veth: failed to delete stale main route %s proto %d: %v",

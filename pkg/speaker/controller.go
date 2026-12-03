@@ -65,6 +65,7 @@ type Controller struct {
 	tcCleanupPending bool
 
 	// gwTargetCache 缓存每个网关 Pod UID 对应的 TC 重定向目标，只要网关 Pod 未重建，即完全免去系统调用与重复计算
+	nodeRouteMu     sync.Mutex // serialize EIP events, Pod changes and periodic BGP/TC reconciliation
 	gwTargetCacheMu sync.RWMutex
 	gwTargetCache   map[string]gwTargetCacheEntry
 
