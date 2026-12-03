@@ -1259,6 +1259,17 @@ func TestGenNatGwStatefulSetModeFollowsExternalNad(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, sts.Spec.Replicas)
 			require.Equal(t, tc.wantReplicas, *sts.Spec.Replicas)
+			container := sts.Spec.Template.Spec.Containers[0]
+			if tc.wantRoutedVeth && tc.wantReplicas > 1 {
+				require.Equal(t, "true", sts.Spec.Template.Annotations[util.NatGwDrainAnnotation])
+				require.Equal(t, int64(20), *sts.Spec.Template.Spec.TerminationGracePeriodSeconds)
+				require.Equal(t, []string{"sleep", "15"}, container.Lifecycle.PreStop.Exec.Command)
+				require.True(t, routedVethAnnotationsChanged(routedVethAnnot, sts.Spec.Template.Annotations))
+			} else {
+				require.Empty(t, sts.Spec.Template.Annotations[util.NatGwDrainAnnotation])
+				require.Zero(t, *sts.Spec.Template.Spec.TerminationGracePeriodSeconds)
+				require.Nil(t, container.Lifecycle.PreStop)
+			}
 			require.Equal(t, tc.wantRoutedVeth, util.IsNatGwRoutedVethMode(sts.Spec.Template.Annotations))
 
 			hasModeEnv := false

@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -142,6 +143,14 @@ func GenNatGwSelectors(selectors []string) map[string]string {
 // IsNatGwRoutedVethMode reports whether the annotations enable routed-veth external attachment mode.
 func IsNatGwRoutedVethMode(annotations map[string]string) bool {
 	return annotations[VpcNatGatewayExternalAttachmentModeAnnotation] == NatGwExternalAttachmentModeRoutedVeth
+}
+
+// NatGwDrainAnnotation is owned by the controller. Only HA routed-veth Pods with
+// a matching preStop hook retain forwarding while their BGP path is withdrawn.
+const NatGwDrainAnnotation = "ovn.kubernetes.io/nat-gw-planned-drain"
+
+func IsNatGwDraining(pod *corev1.Pod) bool {
+	return pod != nil && pod.Annotations[NatGwDrainAnnotation] == "true" && IsNatGwRoutedVethMode(pod.Annotations) && pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp != nil && pod.DeletionTimestamp.After(time.Now())
 }
 
 // IsValidRoutedVethWanTable reports whether table is a valid non-reserved IPv4 routing table ID.

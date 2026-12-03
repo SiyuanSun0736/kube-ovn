@@ -52,3 +52,9 @@ kubectl -n <网关命名空间> exec <网关Pod> -- ip -4 route show dev net1
 ```
 
 预期 `net1` 为 `UP`，没有 `inet` 地址或 IPv4 路由。另一端是节点上的 veth，不需要创建 TAP 或网桥。Pod 重建后会得到新的 veth；后配的互联地址、路由和其他业务配置需要由网关侧重新下发。
+
+## 多副本 PTP 网关的计划内删除
+
+多副本 routed-veth 网关使用节点 Speaker 时，Controller 生成的 Pod 模板包含 `ovn.kubernetes.io/nat-gw-planned-drain: "true"`。正常删除一个副本时，Speaker 收到该节点上的 Pod 变更便重新计算 VIP 的 BGP 通告。在旧 Pod 退出前，保留已有的 TC 重定向和该 Pod 的宿主机 EIP 路由；其他节点仍可通告同一个 VIP。网关容器的 `preStop` 等待 15 秒，Pod 终止宽限期为 20 秒。这个等待是给上游转发表收敛的时间，不是交换机已完成撤路的确认。
+
+已有网关需要更新 StatefulSet 模板并滚动重建，旧模板创建的 Pod 不具备这段宽限期。上线时应先确认另一个副本能独立收发，并在测试集群连续发起新的 DNAT 连接，记录重建期间的成功数、超时数及两个节点的 WAN 抓包。强制删除、节点掉电和故障副本上的既有 NAT 会话不在此保证范围内。
