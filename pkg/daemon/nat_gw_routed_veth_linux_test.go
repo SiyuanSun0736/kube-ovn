@@ -76,21 +76,22 @@ func TestRoutedVethRulePriority(t *testing.T) {
 	}
 }
 
-func TestResolveMacvlanSubnetRoutedVethConfig(t *testing.T) {
-	t.Run("macvlan vlan subinterface derives device, gateway, cidr and table", func(t *testing.T) {
+func TestResolveRoutedVethSubnetConfig(t *testing.T) {
+	t.Run("ptp subnet with vlan wan_device derives table, gateway, cidr and priority", func(t *testing.T) {
 		subnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "ext-vlan2000",
+				Name: "ext-ptp-vlan2000",
 				Annotations: map[string]string{
-					util.NadMacvlanMasterAnnotation: "bond0.2000",
+					util.VpcNatGatewayWanDeviceAnnotation: "bond0.2000",
 				},
 			},
 			Spec: kubeovnv1.SubnetSpec{
+				Provider:  "natgw-ptp.kube-system",
 				CIDRBlock: "198.51.100.0/24",
 				Gateway:   "198.51.100.1",
 			},
 		}
-		cfg, managed, err := resolveMacvlanSubnetRoutedVethConfig(subnet)
+		cfg, managed, err := resolveRoutedVethSubnetConfig(subnet)
 		require.NoError(t, err)
 		require.True(t, managed)
 		require.NotNil(t, cfg)
@@ -101,28 +102,76 @@ func TestResolveMacvlanSubnetRoutedVethConfig(t *testing.T) {
 		assert.Equal(t, 12000, cfg.priority)
 	})
 
-	t.Run("explicit wan table overrides vlan suffix", func(t *testing.T) {
+	t.Run("ptp subnet uses explicit wan_table and wan_gateway", func(t *testing.T) {
 		subnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "ext-explicit",
+				Name: "ext-ptp",
 				Annotations: map[string]string{
-					util.NadMacvlanMasterAnnotation:      "eth1",
-					util.VpcNatGatewayWanTableAnnotation: "2050",
+					util.VpcNatGatewayWanDeviceAnnotation:  "eth1",
+					util.VpcNatGatewayWanTableAnnotation:   "2050",
+					util.VpcNatGatewayWanGatewayAnnotation: "192.0.2.254",
 				},
 			},
 			Spec: kubeovnv1.SubnetSpec{
+				Provider:  "natgw-ptp.kube-system",
 				CIDRBlock: "192.0.2.0/24",
 				Gateway:   "192.0.2.1",
 			},
 		}
-		cfg, managed, err := resolveMacvlanSubnetRoutedVethConfig(subnet)
+		cfg, managed, err := resolveRoutedVethSubnetConfig(subnet)
 		require.NoError(t, err)
 		require.True(t, managed)
+		require.NotNil(t, cfg)
+		assert.Equal(t, "eth1", cfg.device)
+		assert.Equal(t, "192.0.2.254", cfg.gateway.String())
 		assert.Equal(t, 2050, cfg.table)
 		assert.Equal(t, 12050, cfg.priority)
 	})
 
-	t.Run("non-macvlan subnet is ignored", func(t *testing.T) {
+	t.Run("non-vlan wan_device without wan_table returns error", func(t *testing.T) {
+		subnet := &kubeovnv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ext-ptp-no-table",
+				Annotations: map[string]string{
+					util.VpcNatGatewayWanDeviceAnnotation: "eth1",
+				},
+			},
+			Spec: kubeovnv1.SubnetSpec{
+				Provider:  "natgw-ptp.kube-system",
+				CIDRBlock: "192.0.2.0/24",
+				Gateway:   "192.0.2.1",
+			},
+		}
+		cfg, managed, err := resolveRoutedVethSubnetConfig(subnet)
+		require.Error(t, err)
+		assert.True(t, managed)
+		assert.Nil(t, cfg)
+	})
+
+	t.Run("macvlan subnet is ignored", func(t *testing.T) {
+		subnet := &kubeovnv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ext-macvlan-2002",
+				Labels: map[string]string{
+					util.NadMacvlanTypeLabel: "true",
+				},
+				Annotations: map[string]string{
+					util.NadMacvlanMasterAnnotation:       "bond0.2002",
+					util.VpcNatGatewayWanDeviceAnnotation: "bond0.2002",
+				},
+			},
+			Spec: kubeovnv1.SubnetSpec{
+				CIDRBlock: "198.51.100.0/24",
+				Gateway:   "198.51.100.1",
+			},
+		}
+		cfg, managed, err := resolveRoutedVethSubnetConfig(subnet)
+		require.NoError(t, err)
+		assert.False(t, managed)
+		assert.Nil(t, cfg)
+	})
+
+	t.Run("subnet without wan_device is ignored", func(t *testing.T) {
 		subnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{Name: "ovn-default"},
 			Spec: kubeovnv1.SubnetSpec{
@@ -130,7 +179,7 @@ func TestResolveMacvlanSubnetRoutedVethConfig(t *testing.T) {
 				Gateway:   "10.16.0.1",
 			},
 		}
-		cfg, managed, err := resolveMacvlanSubnetRoutedVethConfig(subnet)
+		cfg, managed, err := resolveRoutedVethSubnetConfig(subnet)
 		require.NoError(t, err)
 		assert.False(t, managed)
 		assert.Nil(t, cfg)
@@ -166,6 +215,9 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 	})
 
 	err = testNS.Do(func(_ ns.NetNS) error {
+		if loLink, err := netlink.LinkByName("lo"); err == nil {
+			_ = netlink.LinkSetUp(loLink)
+		}
 		wanLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "bond0.2000"}}
 		if err := netlink.LinkAdd(wanLink); err != nil {
 			if isNetnsPermissionErr(err) {
@@ -184,32 +236,55 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 		require.NoError(t, netlink.RuleAdd(manualRule))
 
 		subnetIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-		extSubnet := &kubeovnv1.Subnet{
+
+		// Legacy macvlan subnet (like las-ssh-gateway-external) sharing bond0.2000 with a different gateway
+		// must be ignored and never conflict with routed-veth ptp subnets.
+		sshSubnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "ext-vlan2000",
+				Name: "las-ssh-gateway-external",
+				Labels: map[string]string{
+					util.NadMacvlanTypeLabel: "true",
+				},
 				Annotations: map[string]string{
 					util.NadMacvlanMasterAnnotation: "bond0.2000",
 				},
 			},
 			Spec: kubeovnv1.SubnetSpec{
+				CIDRBlock: "100.64.16.0/24",
+				Gateway:   "100.64.16.1",
+			},
+		}
+		require.NoError(t, subnetIndexer.Add(sshSubnet))
+
+		// Pure ptp external subnet configured with vpc_nat_gw_wan_device.
+		ptpSubnet := &kubeovnv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ext-ptp-2000",
+				Annotations: map[string]string{
+					util.VpcNatGatewayWanDeviceAnnotation: "bond0.2000",
+				},
+			},
+			Spec: kubeovnv1.SubnetSpec{
+				Provider:  "natgw-ptp.kube-system",
 				CIDRBlock: "198.51.100.0/24",
 				Gateway:   "198.51.100.1",
 			},
 		}
-		require.NoError(t, subnetIndexer.Add(extSubnet))
+		require.NoError(t, subnetIndexer.Add(ptpSubnet))
 
 		c := &Controller{
 			config:        &Configuration{NodeName: "test-node"},
 			subnetsLister: kubeovnlister.NewSubnetLister(subnetIndexer),
 		}
 
-		// 1. Reconcile creates suppress_prefixlength=0 rule, CIDR rule, and table 2000 default route.
+		// 1. Reconcile creates rules/default route for ptp subnet and ignores macvlan las-ssh-gateway-external.
 		c.reconcileRoutedVethSubnets()
 
 		rules, err := netlink.RuleList(netlink.FAMILY_V4)
 		require.NoError(t, err)
 		assert.True(t, hasRule(rules, "198.51.100.0/24", "198.51.100.0/24", unix.RT_TABLE_MAIN, 11999, 31, routedVethNetlinkProtocol))
 		assert.True(t, hasRule(rules, "198.51.100.0/24", "", 2000, 12000, -1, routedVethNetlinkProtocol))
+		assert.False(t, hasRule(rules, "100.64.16.0/24", "", 2000, 12000, -1, routedVethNetlinkProtocol))
 		assert.True(t, hasRule(rules, "117.149.249.75/32", "", 20173, 20173, -1, unix.RTPROT_UNSPEC))
 
 		routes2000, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 2000}, netlink.RT_FILTER_TABLE)
@@ -219,7 +294,7 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 		assert.Equal(t, netlink.RouteProtocol(routedVethNetlinkProtocol), routes2000[0].Protocol)
 
 		// 2. Deleting subnet statelessly removes proto 198 rules and default route, preserving manual rule.
-		require.NoError(t, subnetIndexer.Delete(extSubnet))
+		require.NoError(t, subnetIndexer.Delete(ptpSubnet))
 		c.reconcileRoutedVethSubnets()
 
 		rulesAfter, err := netlink.RuleList(netlink.FAMILY_V4)
