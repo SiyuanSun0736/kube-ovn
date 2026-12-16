@@ -453,14 +453,9 @@ func (c *Controller) handleAddOrUpdateGwNftableLbService(key string) error {
 	if err != nil {
 		return err
 	}
-	if serveEIP && isStatelessLB {
+	if isStatelessLB {
 		if err = c.patchNatGwServiceReturnNextHops(gwName, key, nil); err != nil {
 			klog.Errorf("failed to clear return next hops before updating LB service %s on gateway %s: %v", key, gwName, err)
-			return err
-		}
-	} else if isStatelessLB {
-		if err = c.patchNatGwServiceReturnNextHops(gwName, key, nil); err != nil {
-			klog.Errorf("failed to clear return next hops for non-public LB service %s on gateway %s: %v", key, gwName, err)
 			return err
 		}
 	}
