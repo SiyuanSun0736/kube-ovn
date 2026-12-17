@@ -140,6 +140,9 @@ func (c *Controller) enqueueUpdateIptablesEip(oldObj, newObj any) {
 	if oldEip.Status.Ready != newEip.Status.Ready || oldEip.Status.IP != newEip.Status.IP ||
 		(oldEip.DeletionTimestamp.IsZero() && !newEip.DeletionTimestamp.IsZero()) {
 		usable := newEip.DeletionTimestamp.IsZero() && newEip.Status.Ready && newEip.Status.IP != ""
+		if usable {
+			c.enqueueAddOrUpdateVpcNatGwByName(newEip.Spec.NatGwDp, "eip-ready")
+		}
 		if err := c.enqueueIptablesEipReferrers(newEip, usable); err != nil {
 			klog.Errorf("failed to enqueue referrers of eip %s: %v", newEip.Name, err)
 		}
@@ -619,10 +622,40 @@ func (c *Controller) GetEip(eipName string) (*kubeovnv1.IptablesEIP, error) {
 }
 
 func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
+	gw, err := c.vpcNatGatewayLister.Get(dp)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	if err == nil && util.IsNatGwHAMode(gw) {
+		return c.withNatGwRoleLock(dp, func() error {
+			fresh, getErr := c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Get(context.Background(), dp, metav1.GetOptions{})
+			if getErr != nil {
+				klog.Errorf("failed to get NAT gateway %s before EIP add: %v", dp, getErr)
+				return getErr
+			}
+			return c.createEipInPods(dp, addrV4, ns, util.IsNatGwActiveBackup(fresh))
+		})
+	}
+	return c.createEipInPods(dp, addrV4, ns, false)
+}
+
+func (c *Controller) createEipInPods(dp, addrV4, ns string, activeOnly bool) error {
 	gwPods, err := c.getNatGwPods(dp, ns, false)
 	if err != nil {
 		klog.Error(err)
 		return err
+	}
+	if activeOnly {
+		activePods := make([]*corev1.Pod, 0, 1)
+		for _, pod := range gwPods {
+			if isNatGwActivePod(pod) {
+				activePods = append(activePods, pod)
+			}
+		}
+		if len(activePods) == 0 {
+			return fmt.Errorf("nat gateway %s has no active replica to hold EIP %s", dp, addrV4)
+		}
+		gwPods = activePods
 	}
 	return c.execNatGwRulesInPods(gwPods, natGwEipAdd, []string{addrV4})
 }

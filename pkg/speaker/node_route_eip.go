@@ -72,7 +72,7 @@ func (c *Controller) initNodeRouteEIPMode() {
 		UpdateFunc: func(oldObj, newObj any) {
 			oldPod := oldObj.(*corev1.Pod)
 			newPod := newObj.(*corev1.Pod)
-			if oldPod.UID != newPod.UID || oldPod.Status.Phase != newPod.Status.Phase ||
+			if util.NatGwPodHoldsEIPs(oldPod) != util.NatGwPodHoldsEIPs(newPod) || oldPod.UID != newPod.UID || oldPod.Status.Phase != newPod.Status.Phase ||
 				!oldPod.DeletionTimestamp.Equal(newPod.DeletionTimestamp) ||
 				oldPod.Annotations[util.VpcNatGatewayInitAnnotation] != newPod.Annotations[util.VpcNatGatewayInitAnnotation] {
 				c.enqueueNatGwPod(oldPod)
@@ -348,17 +348,17 @@ func (c *Controller) localNatGwMember(natGwDp string) (*corev1.Pod, error) {
 	}
 	var draining *corev1.Pod
 	for _, pod := range pods {
-		if pod.Spec.NodeName == c.config.NodeName && util.IsNatGwDraining(pod) {
+		if util.NatGwPodHoldsEIPs(pod) && pod.Spec.NodeName == c.config.NodeName && util.IsNatGwDraining(pod) {
 			draining = pod
 		}
-		if pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
+		if util.NatGwPodHoldsEIPs(pod) && pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
 			return pod, nil
 		}
 	}
 	// Fallback to the legacy -0 pod name lookup for single-replica pods/fixtures without gateway labels.
 	defaultPodName := util.GenNatGwPodName(natGwDp)
 	if pod, getErr := c.gwPodsLister.Pods(c.config.VpcNatGwNamespace).Get(defaultPodName); getErr == nil {
-		if pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
+		if util.NatGwPodHoldsEIPs(pod) && pod.Spec.NodeName == c.config.NodeName && !isPodDeleting(pod) && isPodRunning(pod) {
 			return pod, nil
 		}
 	}
