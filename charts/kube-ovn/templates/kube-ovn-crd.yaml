@@ -662,7 +662,7 @@ spec:
                       description: |-
                         Enable BFD health monitoring
                         When enabled, each gateway instance establishes a BFD session with the VPC's BFD port.
-                        The VPC's spec.bfd.enabled must also be set to true.
+                        The VPC's spec.bfdPort.enabled must also be set to true.
                       type: boolean
                     minRX:
                       default: 1000

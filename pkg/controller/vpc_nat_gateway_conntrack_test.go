@@ -130,12 +130,14 @@ func TestGenNatGwStatefulSetConntrackSync(t *testing.T) {
 }
 
 func TestNatGwConntrackSyncStatus(t *testing.T) {
+	gw := newConntrackSyncTestGateway(2, kubeovnv1.VpcNatGatewayConntrackSyncConfig{Enabled: true})
 	readyPod := func(name string, ready bool) *corev1.Pod {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: "kube-system",
 			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{genNatGwConntrackdContainer("gw", util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw))}},
 			Status: corev1.PodStatus{
 				ContainerStatuses: []corev1.ContainerStatus{
 					{Name: "vpc-nat-gw", Ready: true},
@@ -166,6 +168,16 @@ func TestNatGwConntrackSyncStatus(t *testing.T) {
 			Port:           util.NatGwConntrackSyncDefaultPort,
 			Ready:          true,
 		}, status)
+	})
+
+	t.Run("old ready containers during a group or port rollout", func(t *testing.T) {
+		pods := []*corev1.Pod{readyPod("gw-0", true), readyPod("gw-1", true)}
+		for _, config := range []kubeovnv1.VpcNatGatewayConntrackSyncConfig{
+			{Enabled: true, Port: 5000}, {Enabled: true, MulticastGroup: "239.1.2.3"},
+		} {
+			updated := newConntrackSyncTestGateway(2, config)
+			assert.False(t, natGwConntrackSyncStatus(updated, pods).Ready)
+		}
 	})
 
 	t.Run("not ready while a replica lags behind", func(t *testing.T) {

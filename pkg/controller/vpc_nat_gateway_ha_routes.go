@@ -30,6 +30,23 @@ func (c *Controller) reconcileNatGwHA(gw *kubeovnv1.VpcNatGateway, pods []*corev
 			klog.Errorf("failed to reconcile OVN routes for nat gw %s: %v", gw.Name, err)
 			return err
 		}
+		if c.gwNftableLbSvcEnabled() {
+			desired, _, err := c.desiredNatGwVipState(gw.Name, nil)
+			if err != nil {
+				return err
+			}
+			vipPods := pods
+			if util.IsNatGwActiveBackup(gw) {
+				vipPods = nil
+				if active != nil {
+					vipPods = []*corev1.Pod{active}
+				}
+			}
+			if err := c.applyNatGwVipRoutes(gw, desired, vipPods); err != nil {
+				klog.Errorf("failed to reconcile VIP routes for NAT gateway %s: %v", gw.Name, err)
+				return err
+			}
+		}
 		// Only now that the traffic reaches the active replica, take the EIPs from the others
 		if err = c.demoteNatGwStandbyPods(gw, pods, active); err != nil {
 			klog.Errorf("failed to demote the standby instances of nat gw %s: %v", gw.Name, err)
@@ -92,7 +109,7 @@ func natGwHANextHops(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) map[string
 		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
 			continue
 		}
-		if (gw.Spec.BFD.Enabled && natGwPodPendingInit(pod)) || (!gw.Spec.BFD.Enabled && !podReady(pod)) {
+		if natGwPodPendingInit(pod) || (!gw.Spec.BFD.Enabled && !podReady(pod)) {
 			continue
 		}
 		for _, address := range pod.Status.PodIPs {
@@ -136,18 +153,18 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGatew
 		return err
 	}
 
-	// OVN only probes the BFD sessions of policy next hops: the replicas the traffic is not routed
-	// to get a policy of their own, shadowed by the drop policy. It is removed before the drop
-	// policy may be, and added after it is, so that it never carries traffic.
-	var standbyNextHopsAF map[string]string
-	if gw.Spec.BFD.Enabled {
-		standbyNextHopsAF = natGwStandbyNextHops(nextHopsAF, policyNextHopsAF)
+	// Keep BFD up even before the first election and on gateways that only serve
+	// EIPs. The probe policy references the sessions but cannot match traffic.
+	probeHops := natGwStandbyNextHops(nextHopsAF, policyNextHopsAF)
+	if len(internalCIDRsAF) == 0 {
+		probeHops = nextHopsAF
 	}
-	if len(standbyNextHopsAF) == 0 || len(internalCIDRsAF) == 0 {
-		if err := reconcileNatGatewayStandbyPolicies(c.OVNNbClient, gw.Name, gw.Spec.Vpc, af, bfdIDs, nil, nil, externalIDs); err != nil {
-			klog.Errorf("failed to delete standby policies for nat gw %s af %d: %v", gw.Name, af, err)
-			return err
-		}
+	if bfdIP == "" {
+		probeHops = nil
+	}
+	if err := reconcileNatGatewayProbePolicy(c.OVNNbClient, gw.Name, gw.Spec.Vpc, af, bfdIDs, probeHops, externalIDs); err != nil {
+		klog.Errorf("failed to reconcile probe policy for NAT gateway %s IPv%d: %v", gw.Name, af, err)
+		return err
 	}
 
 	// Reconcile the OVN policy routes for this address family
@@ -158,12 +175,6 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGatew
 		return err
 	}
 
-	if len(standbyNextHopsAF) != 0 && len(internalCIDRsAF) != 0 {
-		if err := reconcileNatGatewayStandbyPolicies(c.OVNNbClient, gw.Name, gw.Spec.Vpc, af, bfdIDs, internalCIDRsAF, standbyNextHopsAF, externalIDs); err != nil {
-			klog.Errorf("failed to reconcile standby policies for nat gw %s af %d: %v", gw.Name, af, err)
-			return err
-		}
-	}
 	return nil
 }
 

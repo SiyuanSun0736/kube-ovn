@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,6 +18,8 @@ import (
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 
+	"github.com/kubeovn/kube-ovn/pkg/ovs"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -135,7 +138,7 @@ func TestGetNatGwNextHops(t *testing.T) {
 	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveActive)
 	nextHops := natGwHANextHops(gw, pods)
 
-	assert.Equal(t, map[string]string{"10.0.0.10": "10.0.0.10", "10.0.0.12": "10.0.0.12"}, nextHops,
+	assert.Equal(t, map[string]string{"10.0.0.10": "10.0.0.10"}, nextHops,
 		"without BFD the ready replicas are routed to")
 
 	gw.Spec.BFD.Enabled = true
@@ -311,6 +314,16 @@ func TestNatGwActiveBackupEipMoves(t *testing.T) {
 		require.NoError(t, c.demoteNatGwStandbyPods(gw, pods, active))
 	}
 
+	// A replica inherited from ActiveActive keeps its EIP and has no role until
+	// eip-del succeeds. The failed reconcile must schedule another attempt.
+	recorder.failing = set.New("b")
+	active, err := c.reconcileNatGwActiveBackup(gw, pods)
+	require.NoError(t, err)
+	require.ErrorContains(t, c.demoteNatGwStandbyPods(gw, pods, active), "replica unreachable")
+	require.False(t, natGwPodHasRole(b))
+	recorder.failing = nil
+	recorder.take()
+
 	// From ActiveActive, both replicas held the EIP and answered ARP for it: the oldest one is
 	// elected and announces the EIP again once the other one released it
 	reconcile()
@@ -335,7 +348,7 @@ func TestNatGwActiveBackupEipMoves(t *testing.T) {
 	recorder.failing = set.New("b")
 	reconcile()
 	assert.Equal(t, []string{"a eip-add " + eip, "b eip-del " + eip, "a eip-garp " + eip}, recorder.take())
-	_, err := c.config.KubeClient.CoreV1().Pods(b.Namespace).Get(t.Context(), b.Name, metav1.GetOptions{})
+	_, err = c.config.KubeClient.CoreV1().Pods(b.Namespace).Get(t.Context(), b.Name, metav1.GetOptions{})
 	assert.True(t, k8serrors.IsNotFound(err), "the former active replica is fenced")
 }
 
@@ -392,4 +405,80 @@ func TestCreateEipInPodActiveActive(t *testing.T) {
 
 	require.NoError(t, c.createEipInPod(gw.Name, eip, metav1.NamespaceSystem))
 	assert.ElementsMatch(t, []string{"a eip-add " + eip, "b eip-add " + eip}, recorder.take())
+}
+
+func TestNatGwDeletedEipIsNotRestored(t *testing.T) {
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	pod := newActiveBackupTestPod("a", "node-a", "10.0.0.10", time.Hour)
+	c, recorder := newActiveBackupEipTestController(t, gw, pod)
+	require.NoError(t, c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Delete(t.Context(), "eip", metav1.DeleteOptions{}))
+	_, err := c.reconcileNatGwActiveBackup(gw, []*corev1.Pod{pod})
+	require.NoError(t, err)
+	require.Empty(t, recorder.take())
+}
+
+func TestNatGwBFDWithoutInternalCIDRs(t *testing.T) {
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	gw.Spec.Vpc = "vpc"
+	gw.Spec.BFD.Enabled = true
+	fc := newFakeController(t)
+	ids := map[string]string{ovs.ExternalIDVendor: util.CniTypeName, ovs.ExternalIDVpcNatGateway: gw.Name, "af": "4"}
+	const ip = "10.0.0.5"
+	mock := fc.mockOvnClient.EXPECT()
+	mock.FindBFD(ids).Return([]ovnnb.BFD{{UUID: "bfd", DstIP: ip, LogicalPort: "lrp"}}, nil)
+	mock.ListLogicalRouterPolicies("vpc", util.NatGatewayStandbyPolicyPriority, ids, false).Return(nil, nil)
+	mock.AddLogicalRouterPolicy("vpc", util.NatGatewayStandbyPolicyPriority, "ip4.src == 10.0.0.5 && ip4.src != 10.0.0.5", "reroute", []string{ip}, []string{"bfd"}, ids).Return(nil)
+	mock.DeleteLogicalRouterPolicies("vpc", util.NatGatewayPolicyPriority, ids).Return(nil)
+	mock.DeleteLogicalRouterPolicies("vpc", util.NatGatewayDropPolicyPriority, ids).Return(nil)
+	hops := map[string]string{ip: ip}
+	require.NoError(t, fc.fakeController.reconcileVpcNatGatewayOVNRoutesAF(gw, 4, "lrp", "10.0.0.1", nil, hops, hops))
+}
+
+func TestNatGwHAConfigShutdown(t *testing.T) {
+	for _, enabled := range []string{"false", "true"} {
+		t.Run(enabled, func(t *testing.T) {
+			gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+			gw.Finalizers = []string{natGwHAFinalizer}
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: util.VpcNatGatewayConfig, Namespace: metav1.NamespaceSystem}, Data: map[string]string{"enable-vpc-nat-gw": enabled}}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{ConfigMaps: []*corev1.ConfigMap{cm}, VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}})
+			require.NoError(t, err)
+			c := fc.fakeController
+			if enabled == "false" {
+				mock := fc.mockOvnClient.EXPECT()
+				mock.LogicalRouterExists(gw.Spec.Vpc).Return(true, nil)
+				for _, priority := range []int{util.NatGatewayVipPolicyPriority, util.NatGatewayStandbyPolicyPriority, util.NatGatewayPolicyPriority, util.NatGatewayDropPolicyPriority} {
+					mock.DeleteLogicalRouterPolicies(gw.Spec.Vpc, priority, gomock.Any()).Return(nil)
+				}
+				mock.FindBFD(gomock.Any()).Return(nil, nil)
+			}
+			require.NoError(t, c.handleDelVpcNatGw(metav1.NamespaceSystem+"/"+gw.Name))
+			actual, err := c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Get(t.Context(), gw.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if enabled == "true" {
+				require.Contains(t, actual.Finalizers, natGwHAFinalizer)
+			} else {
+				require.Empty(t, actual.Finalizers)
+			}
+		})
+	}
+}
+
+func TestNatGwVipRouteAfterBFDFailover(t *testing.T) {
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	gw.Spec.BFD.Enabled = true
+	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", 2*time.Hour)
+	b := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
+	for _, pod := range []*corev1.Pod{a, b} {
+		pod.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
+	}
+	fc := newFakeController(t)
+	c := fc.fakeController
+	c.config.EnableGwNftableLbSvc = true
+	mock := fc.mockOvnClient.EXPECT()
+	mock.FindBFD(map[string]string{ovs.ExternalIDVpcNatGateway: gw.Name}).Return([]ovnnb.BFD{{DstIP: "10.0.0.11", Status: new(ovnnb.BFDStatusUp)}}, nil)
+	ids := natGwVipRouteExternalIDs(gw.Name)
+	match := natGwVipRouteMatch("192.0.2.10")
+	mock.ListLogicalRouterPolicies(gw.Spec.Vpc, util.NatGatewayVipPolicyPriority, ids, false).Return(nil, nil)
+	mock.AddLogicalRouterPolicy(gw.Spec.Vpc, util.NatGatewayVipPolicyPriority, match, "reroute", []string{"10.0.0.11"}, nil, ids).Return(nil)
+	require.NoError(t, c.applyNatGwVipRoutes(gw, map[string]string{match: "192.0.2.10"}, []*corev1.Pod{a, b}))
 }

@@ -406,28 +406,15 @@ func reconcileNatGatewayPolicies(
 	return nil
 }
 
-// reconcileNatGatewayStandbyPolicies reconciles the policies routing the internal CIDRs to the
-// standby replicas of an ActiveBackup gateway, with their BFD sessions. OVN only probes a BFD
-// session whose destination is a next hop of a policy, so these policies are what keeps the
-// standby replicas probed: a failover then elects a replica whose path is known to work, and
-// does not wait for its session to come up. They never carry traffic, as they are below the drop
-// policy with the same matches: they must only exist while the drop policy does.
-// No policy is kept when standbyNextHops or internalCIDRs is empty.
-func reconcileNatGatewayStandbyPolicies(
-	ovnClient gatewayPolicyClient,
-	gwName, lrName string,
-	af int,
-	bfdIDs set.Set[string],
-	internalCIDRs []string,
-	standbyNextHops map[string]string,
-	externalIDs map[string]string,
+// reconcileNatGatewayProbePolicy keeps the probe next hops referenced without
+// forwarding any packet to them. Its match includes a gateway Pod IP so two
+// gateways on the same logical router do not claim the same priority/match.
+func reconcileNatGatewayProbePolicy(
+	ovnClient gatewayPolicyClient, gwName, lrName string, af int, bfdIDs set.Set[string],
+	probeHops, externalIDs map[string]string,
 ) error {
-	if len(internalCIDRs) == 0 || len(standbyNextHops) == 0 {
-		if err := ovnClient.DeleteLogicalRouterPolicies(lrName, util.NatGatewayStandbyPolicyPriority, externalIDs); err != nil {
-			klog.Errorf("failed to delete standby policies for NAT gateway %s: %v", gwName, err)
-			return err
-		}
-		return nil
+	if len(probeHops) == 0 {
+		return ovnClient.DeleteLogicalRouterPolicies(lrName, util.NatGatewayStandbyPolicyPriority, externalIDs)
 	}
 
 	policies, err := ovnClient.ListLogicalRouterPolicies(lrName, util.NatGatewayStandbyPolicyPriority, externalIDs, false)
@@ -436,13 +423,12 @@ func reconcileNatGatewayStandbyPolicies(
 		return err
 	}
 
-	matches := set.New[string]()
-	for _, cidr := range internalCIDRs {
-		matches.Insert(fmt.Sprintf("ip%d.src == %s", af, cidr))
-	}
-	nextHops := set.New(slices.Collect(maps.Values(standbyNextHops))...)
+	nextHops := set.New(slices.Collect(maps.Values(probeHops))...)
+	ip := slices.Min(slices.Collect(maps.Values(probeHops)))
+	match := fmt.Sprintf("ip%[1]d.src == %[2]s && ip%[1]d.src != %[2]s", af, ip)
+	found := false
 	for _, policy := range policies {
-		if !matches.Has(policy.Match) {
+		if found || policy.Match != match {
 			if err = ovnClient.DeleteLogicalRouterPolicyByUUID(lrName, policy.UUID); err != nil {
 				err = fmt.Errorf("failed to delete ovn lr policy %q: %w", policy.Match, err)
 				klog.Error(err)
@@ -451,7 +437,7 @@ func reconcileNatGatewayStandbyPolicies(
 			klog.V(3).Infof("deleted standby policy for NAT gateway %s: match %s", gwName, policy.Match)
 			continue
 		}
-		matches.Delete(policy.Match)
+		found = true
 		if nextHops.Equal(set.New(policy.Nexthops...)) && bfdIDs.Equal(set.New(policy.BFDSessions...)) {
 			continue
 		}
@@ -464,7 +450,7 @@ func reconcileNatGatewayStandbyPolicies(
 		klog.V(3).Infof("updated standby policy for NAT gateway %s: match %s, nexthops %v", gwName, policy.Match, policy.Nexthops)
 	}
 
-	for match := range matches {
+	if !found {
 		if err = ovnClient.AddLogicalRouterPolicy(lrName, util.NatGatewayStandbyPolicyPriority, match,
 			ovnnb.LogicalRouterPolicyActionReroute, nextHops.UnsortedList(), bfdIDs.UnsortedList(), externalIDs); err != nil {
 			klog.Error(err)

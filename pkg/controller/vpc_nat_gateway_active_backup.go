@@ -34,7 +34,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 
 	set "k8s.io/apimachinery/pkg/util/sets"
@@ -154,12 +153,14 @@ func (c *Controller) natGwBFDUpIPs(gw *kubeovnv1.VpcNatGateway) (set.Set[string]
 // natGwEipAddrs returns the addresses, with their prefix length, of the EIPs of the gateway
 // in the format of the eip-add and eip-del commands.
 func (c *Controller) natGwEipAddrs(gw *kubeovnv1.VpcNatGateway) ([]string, error) {
-	eips, err := c.iptablesEipsLister.List(labels.Everything())
+	// Read inside the gateway role lock: the informer may still list a released EIP.
+	eips, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().List(context.Background(), metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list eips: %w", err)
 	}
 	var addrs []string
-	for _, eip := range eips {
+	for i := range eips.Items {
+		eip := &eips.Items[i]
 		if eip.Spec.NatGwDp != gw.Name || !eip.DeletionTimestamp.IsZero() || eip.Status.IP == "" {
 			continue
 		}
@@ -272,6 +273,7 @@ func (c *Controller) demoteNatGwStandbyPods(gw *kubeovnv1.VpcNatGateway, pods []
 		return err
 	}
 	reannounce := false
+	var retryErr error
 	for _, pod := range pods {
 		wasActive := isNatGwActivePod(pod)
 		// Not configured yet, a replica holds no EIP and cannot run the script anyway.
@@ -289,6 +291,9 @@ func (c *Controller) demoteNatGwStandbyPods(gw *kubeovnv1.VpcNatGateway, pods []
 					reannounce = true
 				} else {
 					klog.Errorf("failed to remove eips from standby pod %s/%s of nat gw %s: %v", pod.Namespace, pod.Name, gw.Name, err)
+					if mayHoldEips {
+						retryErr = fmt.Errorf("failed to demote pod %s/%s of gateway %s: %w", pod.Namespace, pod.Name, gw.Name, err)
+					}
 				}
 				continue
 			}
@@ -306,7 +311,7 @@ func (c *Controller) demoteNatGwStandbyPods(gw *kubeovnv1.VpcNatGateway, pods []
 			klog.Warningf("failed to announce the eips of nat gw %s from pod %s/%s again: %v", gw.Name, active.Namespace, active.Name, err)
 		}
 	}
-	return nil
+	return retryErr
 }
 
 // fenceNatGwPod deletes a former active replica that could not be demoted. The kubelet stops it,

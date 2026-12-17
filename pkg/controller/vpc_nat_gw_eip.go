@@ -410,7 +410,9 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 					klog.Error(err)
 					return err
 				}
-				if err = c.deleteEipInPod(cachedEip.Spec.NatGwDp, v4ipCidr, c.natEipNamespace(cachedEip)); err != nil {
+				if err = c.withNatGwRoleLock(cachedEip.Spec.NatGwDp, func() error {
+					return c.deleteEipInPod(cachedEip.Spec.NatGwDp, v4ipCidr, c.natEipNamespace(cachedEip))
+				}); err != nil {
 					klog.Errorf("failed to clean eip '%s' in pod, %v", key, err)
 					return err
 				}

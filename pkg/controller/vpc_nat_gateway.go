@@ -226,18 +226,27 @@ func (c *Controller) handleDelVpcNatGw(key string) error {
 
 	c.vpcNatGwKeyMutex.LockKey(gwName)
 	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(gwName) }()
-	if gw, err := c.vpcNatGatewayLister.Get(gwName); err == nil && controllerutil.ContainsFinalizer(gw, natGwHAFinalizer) {
+	gw, err := c.vpcNatGatewayLister.Get(gwName)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	hasHAFinalizer := gw != nil && controllerutil.ContainsFinalizer(gw, natGwHAFinalizer)
+	if hasHAFinalizer {
 		if gw.DeletionTimestamp.IsZero() {
-			return nil
+			// A live CR is also queued when the feature is disabled. Recheck the
+			// ConfigMap so a delayed shutdown event cannot tear down a re-enabled GW.
+			cm, err := c.configMapsLister.ConfigMaps(c.config.PodNamespace).Get(util.VpcNatGatewayConfig)
+			if err != nil && !k8serrors.IsNotFound(err) {
+				klog.Errorf("failed to check NAT ConfigMap before shutting down gateway %s: %v", gwName, err)
+				return err
+			}
+			if err == nil && cm.Data["enable-vpc-nat-gw"] != "false" {
+				return nil
+			}
 		}
 		if err = c.cleanupNatGwHA(gw); err != nil {
 			return err
 		}
-		if err = c.setNatGwHAFinalizer(gw, false); err != nil {
-			return err
-		}
-	} else if err != nil && !k8serrors.IsNotFound(err) {
-		return err
 	}
 	stsName := util.GenNatGwName(gwName)
 	klog.Infof("delete vpc nat gw %s in namespace %s", stsName, stsNamespace)
@@ -248,21 +257,18 @@ func (c *Controller) handleDelVpcNatGw(key string) error {
 	c.natGwLanVipLastSync.Delete(gwName)
 	if err := c.config.KubeClient.AppsV1().StatefulSets(stsNamespace).Delete(context.Background(),
 		stsName, metav1.DeleteOptions{}); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Error(err)
-		return err
-	}
-
-	// Release the share DNAT VIP policy routes this gateway owns. The gateway object may already
-	// be gone; the periodic GC covers that case.
-	gw, err := c.vpcNatGatewayLister.Get(gwName)
-	if err != nil {
 		if !k8serrors.IsNotFound(err) {
-			klog.Error(err)
+			klog.Errorf("failed deleting StatefulSet %s/%s for gateway %s: %v", stsNamespace, stsName, gwName, err)
 			return err
 		}
+		if !hasHAFinalizer {
+			return nil
+		}
+	}
+	if hasHAFinalizer {
+		return c.setNatGwHAFinalizer(gw, false)
+	}
+	if gw == nil {
 		return nil
 	}
 	if err := c.OVNNbClient.DeleteLogicalRouterPolicies(gw.Spec.Vpc, util.NatGatewayVipPolicyPriority, natGwVipRouteExternalIDs(gw.Name)); err != nil {
@@ -295,6 +301,10 @@ func (c *Controller) cleanupNatGwHA(gw *kubeovnv1.VpcNatGateway) error {
 		return err
 	}
 	if exists {
+		if err := c.OVNNbClient.DeleteLogicalRouterPolicies(gw.Spec.Vpc, util.NatGatewayVipPolicyPriority, natGwVipRouteExternalIDs(gw.Name)); err != nil {
+			klog.Errorf("failed deleting VIP policies of gateway %s: %v", gw.Name, err)
+			return err
+		}
 		for _, priority := range []int{util.NatGatewayStandbyPolicyPriority, util.NatGatewayPolicyPriority, util.NatGatewayDropPolicyPriority} {
 			if err := c.OVNNbClient.DeleteLogicalRouterPolicies(gw.Spec.Vpc, priority, ids); err != nil {
 				klog.Errorf("failed deleting HA policies of gateway %s at priority %d: %v", gw.Name, priority, err)
@@ -764,8 +774,8 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 		c.addOrUpdateVpcNatGatewayQueue.AddAfter(key, 3*time.Second)
 	}
 
-	// Share-DNAT VIP state is written by Service reconcile only. Instance replacement is replayed
-	// through handleUpdateVpcDnat, which enqueues the Services after the gateway is ready.
+	// Service reconciliation replays share-DNAT identities after instance replacement.
+	// HA reconciliation also updates their VIP routes when the active gateway changes.
 
 	// Handle QoS update (independent of StatefulSet changes)
 	var desiredQoS *kubeovnv1.QoSPolicy
@@ -2389,6 +2399,10 @@ func natGwConntrackSyncStatus(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) k
 		Ready:          len(pods) == int(util.GetNatGwReplicas(gw)),
 	}
 	for _, pod := range pods {
+		if !natGwPodSyncConfigMatches(pod, status.MulticastGroup, status.Port) {
+			status.Ready = false
+			break
+		}
 		ready := false
 		for _, container := range pod.Status.ContainerStatuses {
 			if container.Name == "conntrackd" && container.Ready && pod.DeletionTimestamp == nil {
@@ -2402,6 +2416,25 @@ func natGwConntrackSyncStatus(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) k
 		}
 	}
 	return status
+}
+
+func natGwPodSyncConfigMatches(pod *corev1.Pod, group string, port int32) bool {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != "conntrackd" {
+			continue
+		}
+		var actualGroup, actualPort string
+		for _, env := range container.Env {
+			switch env.Name {
+			case "CONNTRACK_SYNC_GROUP":
+				actualGroup = env.Value
+			case "CONNTRACK_SYNC_PORT":
+				actualPort = env.Value
+			}
+		}
+		return group == actualGroup && actualPort == strconv.Itoa(int(port))
+	}
+	return false
 }
 
 func (c *Controller) execNatGwQoS(gw *kubeovnv1.VpcNatGateway, qos, operation string) error {
