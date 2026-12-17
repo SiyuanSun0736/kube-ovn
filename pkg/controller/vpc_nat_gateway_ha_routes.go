@@ -168,8 +168,9 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGatew
 	}
 
 	// Reconcile the OVN policy routes for this address family
+	bfdEnabled := gw.Spec.BFD.Enabled && util.IsNatGwHAMode(gw) && gw.DeletionTimestamp.IsZero()
 	if err := reconcileNatGatewayPolicies(c.OVNNbClient,
-		gw.Name, gw.Spec.Vpc, af, gw.Spec.BFD.Enabled, bfdIDs, internalCIDRsAF, policyNextHopsAF, externalIDs,
+		gw.Name, gw.Spec.Vpc, af, bfdEnabled, bfdIDs, internalCIDRsAF, policyNextHopsAF, externalIDs,
 	); err != nil {
 		klog.Errorf("failed to reconcile policies for nat gw %s af %d: %v", gw.Name, af, err)
 		return err

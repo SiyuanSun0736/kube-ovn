@@ -61,21 +61,29 @@ func natGwPodHasRole(pod *corev1.Pod) bool {
 	return ok
 }
 
+func natGwPodHasActiveBackupState(pod *corev1.Pod) bool {
+	return natGwPodHasRole(pod) || pod.Annotations[util.VpcNatGatewayHAModeAnnotation] == string(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+}
+
+// natGwBFDPaths maps each monitored address family to its reachable next hops.
+// A configured family has an entry even before its first session comes up.
+type natGwBFDPaths map[string]set.Set[string]
+
 // natGwPodHealthy reports whether a replica can carry the traffic: running, ready, initialized
-// and, when bfdUp is not nil (BFD enabled), seen up by OVN on one of its addresses.
-func natGwPodHealthy(pod *corev1.Pod, bfdUp set.Set[string]) bool {
+// and, when bfdUp is not nil (BFD enabled), reachable on every address family monitored by the VPC BFD port.
+func natGwPodHealthy(pod *corev1.Pod, bfdUp natGwBFDPaths) bool {
 	if pod.Status.Phase != corev1.PodRunning || !podReady(pod) || pod.DeletionTimestamp != nil || natGwPodPendingInit(pod) {
 		return false
 	}
 	if bfdUp == nil {
 		return true
 	}
-	for _, podIP := range pod.Status.PodIPs {
-		if bfdUp.Has(podIP.IP) {
-			return true
+	for _, up := range bfdUp {
+		if !slices.ContainsFunc(pod.Status.PodIPs, func(ip corev1.PodIP) bool { return up.Has(ip.IP) }) {
+			return false
 		}
 	}
-	return false
+	return len(bfdUp) != 0
 }
 
 func podReady(pod *corev1.Pod) bool {
@@ -90,7 +98,7 @@ func podReady(pod *corev1.Pod) bool {
 // electNatGwActivePod returns the replica that must carry the traffic, nil if none is healthy.
 // The current active replica is kept while healthy so that a recovered replica does not take
 // the traffic back; otherwise the oldest healthy replica, the most proven one, is elected.
-func electNatGwActivePod(pods []*corev1.Pod, bfdUp set.Set[string]) *corev1.Pod {
+func electNatGwActivePod(pods []*corev1.Pod, bfdUp natGwBFDPaths) *corev1.Pod {
 	var elected *corev1.Pod
 	for _, pod := range pods {
 		if !natGwPodHealthy(pod, bfdUp) {
@@ -133,18 +141,29 @@ func natGwActivePodName(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) string 
 }
 
 // natGwBFDUpIPs returns the gateway addresses OVN sees up over BFD, nil when BFD is disabled.
-func (c *Controller) natGwBFDUpIPs(gw *kubeovnv1.VpcNatGateway) (set.Set[string], error) {
+func (c *Controller) natGwBFDUpIPs(gw *kubeovnv1.VpcNatGateway) (natGwBFDPaths, error) {
 	if !gw.Spec.BFD.Enabled {
 		return nil, nil
+	}
+	vpc, err := c.vpcsLister.Get(gw.Spec.Vpc)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get VPC %s for BFD election of gateway %s: %w", gw.Spec.Vpc, gw.Name, err)
+	}
+	v4, v6 := util.SplitStringIP(vpc.Status.BFDPort.IP)
+	up := natGwBFDPaths{}
+	if v4 != "" {
+		up[kubeovnv1.ProtocolIPv4] = set.New[string]()
+	}
+	if v6 != "" {
+		up[kubeovnv1.ProtocolIPv6] = set.New[string]()
 	}
 	bfds, err := c.OVNNbClient.FindBFD(map[string]string{ovs.ExternalIDVpcNatGateway: gw.Name})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list BFD sessions of nat gw %s: %w", gw.Name, err)
 	}
-	up := set.New[string]()
 	for _, bfd := range bfds {
-		if bfd.Status != nil && *bfd.Status == ovnnb.BFDStatusUp {
-			up.Insert(bfd.DstIP)
+		if family := up[util.CheckProtocol(bfd.DstIP)]; family != nil && bfd.LogicalPort == vpc.Status.BFDPort.Name && bfd.Status != nil && *bfd.Status == ovnnb.BFDStatusUp {
+			family.Insert(bfd.DstIP)
 		}
 	}
 	return up, nil
@@ -191,6 +210,8 @@ func (c *Controller) setNatGwRole(pod *corev1.Pod, role string) error {
 	patch := util.KVPatch{util.VpcNatGatewayActiveAnnotation: nil, corev1.PodDeletionCost: nil}
 	if role != "" {
 		patch[util.VpcNatGatewayActiveAnnotation] = role
+	} else {
+		patch[util.VpcNatGatewayHAModeAnnotation] = nil
 	}
 	if role == natGwRoleActive {
 		patch[corev1.PodDeletionCost] = natGwActiveDeletionCost
@@ -287,7 +308,9 @@ func (c *Controller) demoteNatGwStandbyPods(gw *kubeovnv1.VpcNatGateway, pods []
 			if err = c.execNatGwRules(pod, natGwEipDel, addrs); err != nil {
 				if wasActive {
 					// The former active replica may still answer for the EIPs: fence it.
-					c.fenceNatGwPod(gw, pod, err)
+					if fenceErr := c.fenceNatGwPod(gw, pod, err); fenceErr != nil {
+						retryErr = fenceErr
+					}
 					reannounce = true
 				} else {
 					klog.Errorf("failed to remove eips from standby pod %s/%s of nat gw %s: %v", pod.Namespace, pod.Name, gw.Name, err)
@@ -316,22 +339,24 @@ func (c *Controller) demoteNatGwStandbyPods(gw *kubeovnv1.VpcNatGateway, pods []
 
 // fenceNatGwPod deletes a former active replica that could not be demoted. The kubelet stops it,
 // and with it its EIPs, as soon as it can, even after a network partition.
-func (c *Controller) fenceNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod, cause error) {
+func (c *Controller) fenceNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod, cause error) error {
 	klog.Errorf("failed to demote pod %s/%s of nat gw %s, deleting it: %v", pod.Namespace, pod.Name, gw.Name, cause)
 	err := c.config.KubeClient.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name,
 		metav1.DeleteOptions{GracePeriodSeconds: new(int64(0)), Preconditions: &metav1.Preconditions{UID: &pod.UID}})
 	if err != nil && !k8serrors.IsNotFound(err) {
-		klog.Errorf("failed to delete pod %s/%s of nat gw %s: %v", pod.Namespace, pod.Name, gw.Name, err)
-		return
+		err = fmt.Errorf("failed to delete pod %s/%s of nat gw %s: %w", pod.Namespace, pod.Name, gw.Name, err)
+		klog.Error(err)
+		return err
 	}
 	klog.Warningf("deleted pod %s, which could not release the EIPs of VpcNatGateway %s", pod.Name, gw.Name)
+	return nil
 }
 
 // restoreNatGwActiveActive gives the EIPs back to every replica once a gateway leaves
 // ActiveBackup mode, then clears the roles. Any role left on a replica means that the gateway
 // was in ActiveBackup mode and that some replica may lack the EIPs.
 func (c *Controller) restoreNatGwActiveActive(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) error {
-	if !slices.ContainsFunc(pods, natGwPodHasRole) {
+	if !slices.ContainsFunc(pods, natGwPodHasActiveBackupState) {
 		return nil
 	}
 	addrs, err := c.natGwEipAddrs(gw)
@@ -347,9 +372,7 @@ func (c *Controller) restoreNatGwActiveActive(gw *kubeovnv1.VpcNatGateway, pods 
 				return fmt.Errorf("failed to restore eips of nat gw %s in pod %s: %w", gw.Name, pod.Name, err)
 			}
 		}
-	}
-	for _, pod := range pods {
-		if natGwPodHasRole(pod) {
+		if natGwPodHasActiveBackupState(pod) {
 			if err = c.setNatGwRole(pod, ""); err != nil {
 				return err
 			}

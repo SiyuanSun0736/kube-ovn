@@ -299,19 +299,13 @@ func reconcileNatGatewayPolicies(
 	nextHops map[string]string,
 	externalIDs map[string]string,
 ) error {
+	// Install the fallback before removing the last usable reroute policy.
+	if err := reconcileNatGatewayDropPolicies(ovnClient, gwName, lrName, af, bfdEnabled, internalCIDRs, externalIDs); err != nil {
+		klog.Errorf("failed to reconcile drop policies for NAT gateway %s on %s (IPv%d): %v", gwName, lrName, af, err)
+		return err
+	}
 	if len(internalCIDRs) == 0 || len(nextHops) == 0 {
-		// No internal CIDRs/nexthops configured, delete any existing policies
-		if err := ovnClient.DeleteLogicalRouterPolicies(lrName, util.NatGatewayPolicyPriority, externalIDs); err != nil {
-			klog.Errorf("failed to delete policies for NAT gateway %s: %v", gwName, err)
-			return err
-		}
-		klog.V(3).Infof("deleted policies for NAT gateway %s", gwName)
-		if err := ovnClient.DeleteLogicalRouterPolicies(lrName, util.NatGatewayDropPolicyPriority, externalIDs); err != nil {
-			klog.Errorf("failed to delete drop policies for NAT gateway %s: %v", gwName, err)
-			return err
-		}
-		klog.V(3).Infof("deleted drop policies for NAT gateway %s", gwName)
-		return nil
+		return ovnClient.DeleteLogicalRouterPolicies(lrName, util.NatGatewayPolicyPriority, externalIDs)
 	}
 
 	// Get existing main policies
@@ -365,44 +359,43 @@ func reconcileNatGatewayPolicies(
 		klog.V(3).Infof("added policy for NAT gateway %s: match %s, nexthops %v, bfdSessions %v", gwName, match, bfdIPs.UnsortedList(), bfdSessions)
 	}
 
-	// Handle drop policies (only when BFD is enabled)
-	if bfdEnabled {
-		// drop traffic if no nexthop is available
-		if policies, err = ovnClient.ListLogicalRouterPolicies(lrName, util.NatGatewayDropPolicyPriority, externalIDs, false); err != nil {
+	return nil
+}
+
+func reconcileNatGatewayDropPolicies(ovnClient gatewayPolicyClient, gwName, lrName string, af int, bfdEnabled bool, internalCIDRs []string, externalIDs map[string]string) error {
+	if !bfdEnabled || len(internalCIDRs) == 0 {
+		return ovnClient.DeleteLogicalRouterPolicies(lrName, util.NatGatewayDropPolicyPriority, externalIDs)
+	}
+	// drop traffic if no nexthop is available
+	policies, err := ovnClient.ListLogicalRouterPolicies(lrName, util.NatGatewayDropPolicyPriority, externalIDs, false)
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+	matches := set.New[string]()
+	for _, cidr := range internalCIDRs {
+		matches.Insert(fmt.Sprintf("ip%d.src == %s", af, cidr))
+	}
+	for _, policy := range policies {
+		if matches.Has(policy.Match) {
+			matches.Delete(policy.Match)
+			continue
+		}
+		if err = ovnClient.DeleteLogicalRouterPolicyByUUID(lrName, policy.UUID); err != nil {
+			err = fmt.Errorf("failed to delete ovn lr policy %q: %w", policy.Match, err)
 			klog.Error(err)
 			return err
 		}
-		matches = set.New[string]()
-		for _, cidr := range internalCIDRs {
-			matches.Insert(fmt.Sprintf("ip%d.src == %s", af, cidr))
-		}
-		for _, policy := range policies {
-			if matches.Has(policy.Match) {
-				matches.Delete(policy.Match)
-				continue
-			}
-			if err = ovnClient.DeleteLogicalRouterPolicyByUUID(lrName, policy.UUID); err != nil {
-				err = fmt.Errorf("failed to delete ovn lr policy %q: %w", policy.Match, err)
-				klog.Error(err)
-				return err
-			}
-			klog.V(3).Infof("deleted drop policy for NAT gateway %s: match %s", gwName, policy.Match)
-		}
-		for _, match := range matches.UnsortedList() {
-			if err = ovnClient.AddLogicalRouterPolicy(lrName, util.NatGatewayDropPolicyPriority, match,
-				ovnnb.LogicalRouterPolicyActionDrop, nil, nil, externalIDs); err != nil {
-				klog.Error(err)
-				return err
-			}
-			klog.V(3).Infof("added drop policy for NAT gateway %s: match %s", gwName, match)
-		}
-	} else if err = ovnClient.DeleteLogicalRouterPolicies(lrName, util.NatGatewayDropPolicyPriority, externalIDs); err != nil {
-		klog.Error(err)
-		return err
-	} else {
-		klog.V(3).Infof("deleted drop policies for NAT gateway %s (BFD disabled)", gwName)
+		klog.V(3).Infof("deleted drop policy for NAT gateway %s: match %s", gwName, policy.Match)
 	}
-
+	for _, match := range matches.UnsortedList() {
+		if err = ovnClient.AddLogicalRouterPolicy(lrName, util.NatGatewayDropPolicyPriority, match,
+			ovnnb.LogicalRouterPolicyActionDrop, nil, nil, externalIDs); err != nil {
+			klog.Error(err)
+			return err
+		}
+		klog.V(3).Infof("added drop policy for NAT gateway %s: match %s", gwName, match)
+	}
 	return nil
 }
 

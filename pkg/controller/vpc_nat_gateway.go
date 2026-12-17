@@ -740,7 +740,7 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) error {
 			return err
 		}
 	}
-	if util.IsNatGwHAMode(gw) || controllerutil.ContainsFinalizer(gw, natGwHAFinalizer) || gw.Status.ActiveInstance != "" || slices.ContainsFunc(pods, natGwPodHasRole) {
+	if util.IsNatGwHAMode(gw) || controllerutil.ContainsFinalizer(gw, natGwHAFinalizer) || gw.Status.ActiveInstance != "" || slices.ContainsFunc(pods, natGwPodHasActiveBackupState) {
 		pods, err = c.listNatGwPods(gw)
 		if err != nil {
 			klog.Errorf("failed to list pods for HA reconciliation of nat gateway %s: %v", key, err)

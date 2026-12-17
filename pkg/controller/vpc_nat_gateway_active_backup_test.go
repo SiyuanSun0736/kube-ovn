@@ -14,7 +14,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	set "k8s.io/apimachinery/pkg/util/sets"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 
@@ -73,7 +76,7 @@ func TestElectNatGwActivePod(t *testing.T) {
 	tests := []struct {
 		name     string
 		pods     []*corev1.Pod
-		bfdUp    set.Set[string]
+		bfdUp    natGwBFDPaths
 		expected string
 	}{
 		{"oldest healthy replica is elected", []*corev1.Pod{youngest(), oldest(), middle()}, nil, "a"},
@@ -81,8 +84,8 @@ func TestElectNatGwActivePod(t *testing.T) {
 		{"unready active replica is replaced", []*corev1.Pod{notReady(active(oldest())), youngest(), middle()}, nil, "b"},
 		{"terminating replica is skipped", []*corev1.Pod{terminating(oldest()), youngest()}, nil, "c"},
 		{"uninitialized replica is skipped", []*corev1.Pod{notInitialized(oldest()), youngest()}, nil, "c"},
-		{"active replica down over BFD is replaced", []*corev1.Pod{active(oldest()), youngest()}, set.New("10.0.0.12"), "c"},
-		{"replica never seen up over BFD is skipped", []*corev1.Pod{oldest(), youngest()}, set.New[string](), ""},
+		{"active replica down over BFD is replaced", []*corev1.Pod{active(oldest()), youngest()}, natGwBFDPaths{kubeovnv1.ProtocolIPv4: set.New("10.0.0.12")}, "c"},
+		{"replica never seen up over BFD is skipped", []*corev1.Pod{oldest(), youngest()}, natGwBFDPaths{}, ""},
 		{"no healthy replica", []*corev1.Pod{notReady(oldest())}, nil, ""},
 	}
 	for _, tt := range tests {
@@ -229,7 +232,7 @@ func TestNatGwActiveBackupTransitions(t *testing.T) {
 	youngest.DeletionTimestamp = new(metav1.Now())
 	survivor := newActiveBackupTestPod("d", "node-d", "10.0.0.13", time.Minute)
 	survivor.Namespace = metav1.NamespaceSystem
-	survivor.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleStandby
+	survivor.Annotations[util.VpcNatGatewayHAModeAnnotation] = string(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
 	_, err = c.config.KubeClient.CoreV1().Pods(survivor.Namespace).Create(t.Context(), survivor, metav1.CreateOptions{})
 	require.NoError(t, err)
 	pods = []*corev1.Pod{survivor, pending}
@@ -237,6 +240,9 @@ func TestNatGwActiveBackupTransitions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, active)
 	assert.Equal(t, map[string][2]string{"d": {}, "c": {}}, natGwTestRoles(t, c, pods...))
+	restored, err := c.config.KubeClient.CoreV1().Pods(survivor.Namespace).Get(t.Context(), survivor.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.True(t, util.NatGwPodHoldsEIPs(restored))
 }
 
 func TestNatGwStandbyNextHops(t *testing.T) {
@@ -471,14 +477,52 @@ func TestNatGwVipRouteAfterBFDFailover(t *testing.T) {
 	for _, pod := range []*corev1.Pod{a, b} {
 		pod.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
 	}
-	fc := newFakeController(t)
+	gw.Spec.Vpc = "vpc"
+	vpc := &kubeovnv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: gw.Spec.Vpc}}
+	vpc.Status.BFDPort = kubeovnv1.BFDPortStatus{Name: "bfd-port", IP: "10.0.0.1,fd00::1"}
+	a.Status.PodIPs = append(a.Status.PodIPs, corev1.PodIP{IP: "fd00::a"})
+	b.Status.PodIPs = append(b.Status.PodIPs, corev1.PodIP{IP: "fd00::b"})
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*kubeovnv1.Vpc{vpc}})
+	require.NoError(t, err)
 	c := fc.fakeController
 	c.config.EnableGwNftableLbSvc = true
 	mock := fc.mockOvnClient.EXPECT()
-	mock.FindBFD(map[string]string{ovs.ExternalIDVpcNatGateway: gw.Name}).Return([]ovnnb.BFD{{DstIP: "10.0.0.11", Status: new(ovnnb.BFDStatusUp)}}, nil)
+	mock.FindBFD(map[string]string{ovs.ExternalIDVpcNatGateway: gw.Name}).Return([]ovnnb.BFD{
+		{LogicalPort: "bfd-port", DstIP: "10.0.0.11", Status: new(ovnnb.BFDStatusUp)},
+		{LogicalPort: "bfd-port", DstIP: "fd00::a", Status: new(ovnnb.BFDStatusUp)},
+		{LogicalPort: "bfd-port", DstIP: "fd00::b", Status: new(ovnnb.BFDStatusUp)},
+	}, nil)
 	ids := natGwVipRouteExternalIDs(gw.Name)
 	match := natGwVipRouteMatch("192.0.2.10")
 	mock.ListLogicalRouterPolicies(gw.Spec.Vpc, util.NatGatewayVipPolicyPriority, ids, false).Return(nil, nil)
 	mock.AddLogicalRouterPolicy(gw.Spec.Vpc, util.NatGatewayVipPolicyPriority, match, "reroute", []string{"10.0.0.11"}, nil, ids).Return(nil)
 	require.NoError(t, c.applyNatGwVipRoutes(gw, map[string]string{match: "192.0.2.10"}, []*corev1.Pod{a, b}))
+}
+
+func TestNatGwRetryFailedFence(t *testing.T) {
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", time.Hour)
+	b := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
+	a.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
+	b.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
+	c, recorder := newActiveBackupEipTestController(t, gw, a, b)
+	recorder.failing = set.New(b.Name)
+	apiErr := errors.New("delete failed")
+	c.config.KubeClient.(*k8sfake.Clientset).PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apiErr
+	})
+	require.ErrorIs(t, c.demoteNatGwStandbyPods(gw, []*corev1.Pod{a, b}, a), apiErr)
+}
+
+func TestNatGwBFDDropWithoutNextHops(t *testing.T) {
+	fc := newFakeController(t)
+	mock := fc.mockOvnClient.EXPECT()
+	ids := map[string]string{ovs.ExternalIDVpcNatGateway: "gw"}
+	const cidr = "10.1.0.0/16"
+	gomock.InOrder(
+		mock.ListLogicalRouterPolicies("vpc", util.NatGatewayDropPolicyPriority, ids, false).Return(nil, nil),
+		mock.AddLogicalRouterPolicy("vpc", util.NatGatewayDropPolicyPriority, "ip4.src == "+cidr, "drop", nil, nil, ids).Return(nil),
+		mock.DeleteLogicalRouterPolicies("vpc", util.NatGatewayPolicyPriority, ids).Return(nil),
+	)
+	require.NoError(t, reconcileNatGatewayPolicies(fc.mockOvnClient, "gw", "vpc", 4, true, nil, []string{cidr}, nil, ids))
 }
