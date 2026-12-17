@@ -31,6 +31,7 @@ const (
 	routedVethNetlinkProtocol = 198
 
 	// Policy rule priority constants for routed-veth WAN tables (e.g. bond0.2000..2009).
+	routedVethMainLookupPriority    = 1 // After local, before host ISP source rules.
 	routedVethRulePriorityBase      = 10000
 	routedVethRulePriorityVlanBase  = 2000
 	routedVethRulePriorityRange     = 10
@@ -153,7 +154,7 @@ func (c *Controller) reconcileRoutedVethSubnets() {
 			gw:      cfg.gateway.String(),
 		}] = newRoutedVethDefaultRoute(wanLink.Attrs().Index, cfg)
 
-		suppressRule := newRoutedVethSuppressMainRule(cfg.cidr, cfg.priority-1)
+		suppressRule := newRoutedVethSuppressMainRule(cfg.cidr)
 		tableRule := newRoutedVethSubnetRule(cfg.cidr, cfg.table, cfg.priority)
 		for _, rule := range []*netlink.Rule{suppressRule, tableRule} {
 			if err := ensureRoutedVethRule(rule); err != nil {
@@ -563,14 +564,13 @@ func ensureRoutedVethDefaultRoute(wanIfindex int, cfg *routedVethSubnetConfig) e
 	return nil
 }
 
-func newRoutedVethSuppressMainRule(cidr *net.IPNet, priority int) *netlink.Rule {
+func newRoutedVethSuppressMainRule(cidr *net.IPNet) *netlink.Rule {
 	rule := netlink.NewRule()
 	rule.Family = netlink.FAMILY_V4
 	rule.Src = cidr
-	rule.Dst = cidr
 	rule.Table = unix.RT_TABLE_MAIN
-	rule.SuppressPrefixlen = 31
-	rule.Priority = priority
+	rule.SuppressPrefixlen = 0
+	rule.Priority = routedVethMainLookupPriority
 	rule.Protocol = routedVethNetlinkProtocol
 	return rule
 }
