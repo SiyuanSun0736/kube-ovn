@@ -5,6 +5,7 @@ package daemon
 import (
 	"errors"
 	"net"
+	"os"
 	"strings"
 	"testing"
 
@@ -80,7 +81,8 @@ func TestResolveMacvlanSubnetRoutedVethConfig(t *testing.T) {
 	t.Run("macvlan vlan subinterface derives device, gateway, cidr and table", func(t *testing.T) {
 		subnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "ext-vlan2000",
+				Name:   "ext-vlan2000",
+				Labels: map[string]string{util.NadMacvlanTypeLabel: "true"},
 				Annotations: map[string]string{
 					util.NadMacvlanMasterAnnotation: "bond0.2000",
 				},
@@ -186,7 +188,8 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 		subnetIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 		extSubnet := &kubeovnv1.Subnet{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "ext-vlan2000",
+				Name:   "ext-vlan2000",
+				Labels: map[string]string{util.NadMacvlanTypeLabel: "true"},
 				Annotations: map[string]string{
 					util.NadMacvlanMasterAnnotation: "bond0.2000",
 				},
@@ -203,12 +206,24 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 			subnetsLister: kubeovnlister.NewSubnetLister(subnetIndexer),
 		}
 
-		// 1. Reconcile creates suppress_prefixlength=0 rule, CIDR rule, and table 2000 default route.
+		hostAddr, err := netlink.ParseAddr("198.51.100.2/24")
+		require.NoError(t, err)
+		require.NoError(t, netlink.AddrAdd(wanLink, hostAddr))
+
+		// Upgrade a node with the old same-subnet /32 lookup already installed.
+		_, cidr, err := net.ParseCIDR(extSubnet.Spec.CIDRBlock)
+		require.NoError(t, err)
+		legacy := netlink.NewRule()
+		legacy.Family, legacy.Table, legacy.Priority = netlink.FAMILY_V4, unix.RT_TABLE_MAIN, 11999
+		legacy.Src, legacy.Dst = cidr, cidr
+		legacy.SuppressPrefixlen, legacy.Protocol = 31, routedVethNetlinkProtocol
+		require.NoError(t, netlink.RuleAdd(legacy))
 		c.reconcileRoutedVethSubnets()
 
 		rules, err := netlink.RuleList(netlink.FAMILY_V4)
 		require.NoError(t, err)
-		assert.True(t, hasRule(rules, "198.51.100.0/24", "198.51.100.0/24", unix.RT_TABLE_MAIN, 11999, 31, routedVethNetlinkProtocol))
+		assert.False(t, hasRule(rules, cidr.String(), cidr.String(), unix.RT_TABLE_MAIN, 11999, 31, routedVethNetlinkProtocol))
+		assert.True(t, hasRule(rules, cidr.String(), "", unix.RT_TABLE_MAIN, 1, 0, routedVethNetlinkProtocol))
 		assert.True(t, hasRule(rules, "198.51.100.0/24", "", 2000, 12000, -1, routedVethNetlinkProtocol))
 		assert.True(t, hasRule(rules, "117.149.249.75/32", "", 20173, 20173, -1, unix.RTPROT_UNSPEC))
 
@@ -218,13 +233,15 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 		assert.Equal(t, "198.51.100.1", routes2000[0].Gw.String())
 		assert.Equal(t, netlink.RouteProtocol(routedVethNetlinkProtocol), routes2000[0].Protocol)
 
-		// 2. Deleting subnet statelessly removes proto 198 rules and default route, preserving manual rule.
+		testRoutedVethMainLookup(t, wanLink, hostAddr.IP)
+
+		// Deleting subnet statelessly removes proto 198 rules and default route, preserving manual rule.
 		require.NoError(t, subnetIndexer.Delete(extSubnet))
 		c.reconcileRoutedVethSubnets()
 
 		rulesAfter, err := netlink.RuleList(netlink.FAMILY_V4)
 		require.NoError(t, err)
-		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", "198.51.100.0/24", unix.RT_TABLE_MAIN, 11999, 31, routedVethNetlinkProtocol))
+		assert.False(t, hasRule(rulesAfter, cidr.String(), "", unix.RT_TABLE_MAIN, 1, 0, routedVethNetlinkProtocol))
 		assert.False(t, hasRule(rulesAfter, "198.51.100.0/24", "", 2000, 12000, -1, routedVethNetlinkProtocol))
 		assert.True(t, hasRule(rulesAfter, "117.149.249.75/32", "", 20173, 20173, -1, unix.RTPROT_UNSPEC))
 
@@ -234,6 +251,52 @@ func TestRoutedVethStatelessSubnetNetns(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+}
+
+// Exercise both locally generated replies and packets forwarded from a NAT gateway.
+func testRoutedVethMainLookup(t *testing.T, wan netlink.Link, hostIP net.IP) {
+	t.Helper()
+	addLink := func(name, address string) *netlink.Dummy {
+		t.Helper()
+		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}
+		require.NoError(t, netlink.LinkAdd(link))
+		require.NoError(t, netlink.LinkSetUp(link))
+		addr, err := netlink.ParseAddr(address)
+		require.NoError(t, err)
+		require.NoError(t, netlink.AddrAdd(link, addr))
+		return link
+	}
+	ovn := addLink("ovn0", "100.64.0.2/24")
+	otherWAN := addLink("wan-other", "192.0.2.1/28")
+	gw := addLink("gw-in", "169.254.0.1/30")
+	for _, dev := range []string{"all", gw.Name} {
+		require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/conf/"+dev+"/rp_filter", []byte("0"), 0o600))
+	}
+	_, pods, err := net.ParseCIDR("10.222.0.0/16")
+	require.NoError(t, err)
+	require.NoError(t, netlink.RouteAdd(&netlink.Route{LinkIndex: ovn.Index, Dst: pods, Gw: net.ParseIP("100.64.0.1")}))
+	for _, table := range []int{unix.RT_TABLE_MAIN, 1030} {
+		require.NoError(t, netlink.RouteAdd(&netlink.Route{Table: table, LinkIndex: wan.Attrs().Index, Gw: net.ParseIP("198.51.100.1")}))
+	}
+
+	lookup := func(src net.IP, dst, iif string, table, ifindex int) {
+		t.Helper()
+		routes, err := netlink.RouteGetWithOptions(net.ParseIP(dst), &netlink.RouteGetOptions{SrcAddr: src, Iif: iif})
+		require.NoError(t, err)
+		require.Len(t, routes, 1)
+		assert.Equal(t, table, routes[0].Table)
+		assert.Equal(t, ifindex, routes[0].LinkIndex)
+	}
+	lookup(hostIP, "10.222.1.2", "", unix.RT_TABLE_MAIN, ovn.Index)
+	isp := netlink.NewRule()
+	isp.Src = &net.IPNet{IP: hostIP, Mask: net.CIDRMask(32, 32)}
+	isp.Priority, isp.Table = 1000, 1030
+	require.NoError(t, netlink.RuleAdd(isp))
+	lookup(hostIP, "10.222.1.2", "", unix.RT_TABLE_MAIN, ovn.Index)
+	lookup(hostIP, "203.0.113.1", "", isp.Table, wan.Attrs().Index)
+	eip := net.ParseIP("198.51.100.3")
+	lookup(eip, "192.0.2.6", gw.Name, unix.RT_TABLE_MAIN, otherWAN.Index)
+	lookup(eip, "203.0.113.1", gw.Name, 2000, wan.Attrs().Index)
 }
 
 func TestDrainingNatGwRetainsOnlyItsOwnRoutes(t *testing.T) {
