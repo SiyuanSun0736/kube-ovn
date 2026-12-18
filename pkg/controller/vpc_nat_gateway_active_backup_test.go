@@ -12,12 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	set "k8s.io/apimachinery/pkg/util/sets"
-	k8sfake "k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/util/workqueue"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 
@@ -32,15 +30,17 @@ func newActiveBackupTestPod(name, node, ip string, age time.Duration) *corev1.Po
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              name,
+			UID:               types.UID(name),
 			CreationTimestamp: metav1.NewTime(time.Now().Add(-age)),
 			Labels:            map[string]string{util.VpcNatGatewayLabel: "true"},
-			Annotations:       map[string]string{util.VpcNatGatewayInitAnnotation: "true"},
+			Annotations:       map[string]string{util.VpcNatGatewayInitAnnotation: "true", natGwReplayAnnotation: name + "/container"},
 		},
 		Spec: corev1.PodSpec{NodeName: node},
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
-			PodIPs:     []corev1.PodIP{{IP: ip}},
+			Phase:             corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: vpcNatGwContainerName, ContainerID: "container", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			PodIPs:            []corev1.PodIP{{IP: ip}},
 		},
 	}
 }
@@ -111,8 +111,8 @@ func TestNatGwPolicyNextHops(t *testing.T) {
 	assert.Equal(t, map[string]string{"10.0.0.11": "10.0.0.11"},
 		natGwPolicyNextHops(newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup), nextHops, active),
 		"ActiveBackup routes to the active replica alone")
-	assert.Equal(t, nextHops, natGwPolicyNextHops(newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup), nextHops, nil),
-		"ActiveBackup without an active replica routes to every replica, so that OVN probes them over BFD")
+	assert.Empty(t, natGwPolicyNextHops(newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup), nextHops, nil),
+		"without an elected replica only the probe policy may reference candidates")
 }
 
 func TestNatGwActivePodName(t *testing.T) {
@@ -206,16 +206,13 @@ func TestNatGwActiveBackupTransitions(t *testing.T) {
 	active, err := c.reconcileNatGwActiveBackup(activeActive, pods)
 	require.NoError(t, err)
 	assert.Nil(t, active)
-	require.NoError(t, c.demoteNatGwStandbyPods(activeActive, pods, active))
+
 	assert.Equal(t, map[string][2]string{"a": {}, "b": {}, "c": {}}, natGwTestRoles(t, c, pods...))
 
 	// Switch to ActiveBackup: the oldest replica is elected, the initialized standby is demoted
 	active, err = c.reconcileNatGwActiveBackup(activeBackup, pods)
 	require.NoError(t, err)
 	require.Equal(t, oldest, active)
-	assert.Equal(t, map[string][2]string{"a": {"true", natGwActiveDeletionCost}, "b": {}, "c": {}}, natGwTestRoles(t, c, pods...),
-		"the standby keeps its EIPs until the routes moved")
-	require.NoError(t, c.demoteNatGwStandbyPods(activeBackup, pods, active))
 	assert.Equal(t, map[string][2]string{"a": {"true", natGwActiveDeletionCost}, "b": {"false", ""}, "c": {}}, natGwTestRoles(t, c, pods...),
 		"a replica that is not initialized yet holds no EIP and is left alone")
 
@@ -224,7 +221,7 @@ func TestNatGwActiveBackupTransitions(t *testing.T) {
 	active, err = c.reconcileNatGwActiveBackup(activeBackup, pods)
 	require.NoError(t, err)
 	require.Equal(t, youngest, active)
-	require.NoError(t, c.demoteNatGwStandbyPods(activeBackup, pods, active))
+
 	assert.Equal(t, [2]string{"true", natGwActiveDeletionCost}, natGwTestRoles(t, c, youngest)["b"])
 
 	// The new active replica goes away as well before the switch back to ActiveActive: the role
@@ -313,55 +310,42 @@ func TestNatGwActiveBackupEipMoves(t *testing.T) {
 	pods := []*corev1.Pod{a, b}
 	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
 	c, recorder := newActiveBackupEipTestController(t, gw, pods...)
-	reconcile := func() {
-		t.Helper()
-		active, err := c.reconcileNatGwActiveBackup(gw, pods)
-		require.NoError(t, err)
-		require.NoError(t, c.demoteNatGwStandbyPods(gw, pods, active))
-	}
-
-	// A replica inherited from ActiveActive keeps its EIP and has no role until
-	// eip-del succeeds. The failed reconcile must schedule another attempt.
 	recorder.failing = set.New("b")
 	active, err := c.reconcileNatGwActiveBackup(gw, pods)
-	require.NoError(t, err)
-	require.ErrorContains(t, c.demoteNatGwStandbyPods(gw, pods, active), "replica unreachable")
-	require.False(t, natGwPodHasRole(b))
+	require.ErrorContains(t, err, "replica unreachable")
+	require.Nil(t, active)
+	require.Equal(t, []string{"b eip-release 192.0.2.10"}, recorder.take())
+
 	recorder.failing = nil
-	recorder.take()
+	active, err = c.reconcileNatGwActiveBackup(gw, pods)
+	require.NoError(t, err)
+	require.Equal(t, a, active)
+	require.Equal(t, []string{"b eip-release 192.0.2.10", "a eip-add " + eip}, recorder.take())
+	require.Contains(t, a.Finalizers, natGwOwnerFinalizer)
 
-	// From ActiveActive, both replicas held the EIP and answered ARP for it: the oldest one is
-	// elected and announces the EIP again once the other one released it
-	reconcile()
-	assert.Equal(t, []string{"a eip-add " + eip, "b eip-del " + eip, "a eip-garp " + eip}, recorder.take())
+	a.DeletionTimestamp = new(metav1.Now())
+	recorder.failing = set.New("a")
+	active, err = c.reconcileNatGwActiveBackup(gw, pods)
+	require.ErrorContains(t, err, "replica unreachable")
+	require.Nil(t, active)
+	require.Equal(t, []string{"a eip-release 192.0.2.10"}, recorder.take())
+	stored, err := c.config.KubeClient.CoreV1().Pods(a.Namespace).Get(t.Context(), a.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Contains(t, stored.Finalizers, natGwOwnerFinalizer)
 
-	// Steady state: the active replica is made sure to hold the EIP, the standby not to, and
-	// nothing is announced
-	reconcile()
-	assert.Equal(t, []string{"a eip-add " + eip, "b eip-del " + eip}, recorder.take())
-
-	// Failover: the new active replica takes the EIP before the former one releases it, then
-	// announces it again, as the former one may have answered ARP requests meanwhile
-	a.Status.Conditions[0].Status = corev1.ConditionFalse
-	reconcile()
-	assert.Equal(t, []string{"b eip-add " + eip, "a eip-del " + eip, "b eip-garp " + eip}, recorder.take())
-	assert.Equal(t, map[string][2]string{"a": {"false", ""}, "b": {"true", natGwActiveDeletionCost}}, natGwTestRoles(t, c, pods...))
-
-	// Failover to a replica while the former active one cannot release the EIP: it is fenced,
-	// and the EIP is announced again all the same
-	a.Status.Conditions[0].Status = corev1.ConditionTrue
-	b.Status.Conditions[0].Status = corev1.ConditionFalse
-	recorder.failing = set.New("b")
-	reconcile()
-	assert.Equal(t, []string{"a eip-add " + eip, "b eip-del " + eip, "a eip-garp " + eip}, recorder.take())
-	_, err = c.config.KubeClient.CoreV1().Pods(b.Namespace).Get(t.Context(), b.Name, metav1.GetOptions{})
-	assert.True(t, k8serrors.IsNotFound(err), "the former active replica is fenced")
+	recorder.failing = nil
+	active, err = c.reconcileNatGwActiveBackup(gw, pods)
+	require.NoError(t, err)
+	require.Equal(t, b, active)
+	require.Equal(t, []string{"a eip-release 192.0.2.10", "b eip-add " + eip}, recorder.take())
+	require.NotContains(t, a.Finalizers, natGwOwnerFinalizer)
 }
 
 func TestCreateEipInPodFollowsActiveReplica(t *testing.T) {
 	const eip = "192.0.2.20/24"
 	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", 2*time.Hour)
 	b := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
+	a.Finalizers = []string{natGwOwnerFinalizer}
 	a.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
 	b.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleStandby
 	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
@@ -482,7 +466,9 @@ func TestNatGwVipRouteAfterBFDFailover(t *testing.T) {
 	vpc.Status.BFDPort = kubeovnv1.BFDPortStatus{Name: "bfd-port", IP: "10.0.0.1,fd00::1"}
 	a.Status.PodIPs = append(a.Status.PodIPs, corev1.PodIP{IP: "fd00::a"})
 	b.Status.PodIPs = append(b.Status.PodIPs, corev1.PodIP{IP: "fd00::b"})
-	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*kubeovnv1.Vpc{vpc}})
+	gw.Spec.Subnet = "gw-subnet"
+	subnet := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: gw.Spec.Subnet}, Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.0.0.0/24,fd00::/64"}}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*kubeovnv1.Vpc{vpc}, Subnets: []*kubeovnv1.Subnet{subnet}})
 	require.NoError(t, err)
 	c := fc.fakeController
 	c.config.EnableGwNftableLbSvc = true
@@ -499,19 +485,14 @@ func TestNatGwVipRouteAfterBFDFailover(t *testing.T) {
 	require.NoError(t, c.applyNatGwVipRoutes(gw, map[string]string{match: "192.0.2.10"}, []*corev1.Pod{a, b}))
 }
 
-func TestNatGwRetryFailedFence(t *testing.T) {
-	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
-	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", time.Hour)
-	b := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
-	a.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
-	b.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
-	c, recorder := newActiveBackupEipTestController(t, gw, a, b)
-	recorder.failing = set.New(b.Name)
-	apiErr := errors.New("delete failed")
-	c.config.KubeClient.(*k8sfake.Clientset).PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apiErr
-	})
-	require.ErrorIs(t, c.demoteNatGwStandbyPods(gw, []*corev1.Pod{a, b}, a), apiErr)
+func TestNatGwReplayIdentity(t *testing.T) {
+	pod := newActiveBackupTestPod("a", "node-a", "10.0.0.1", time.Hour)
+	require.True(t, natGwPodHealthy(pod, nil))
+	pod.Status.ContainerStatuses[0].ContainerID = "restarted"
+	require.False(t, natGwPodHealthy(pod, nil))
+	pod.Status.ContainerStatuses[0].ContainerID = "container"
+	pod.UID = "replacement"
+	require.False(t, natGwPodHealthy(pod, nil))
 }
 
 func TestNatGwBFDDropWithoutNextHops(t *testing.T) {
@@ -525,4 +506,73 @@ func TestNatGwBFDDropWithoutNextHops(t *testing.T) {
 		mock.DeleteLogicalRouterPolicies("vpc", util.NatGatewayPolicyPriority, ids).Return(nil),
 	)
 	require.NoError(t, reconcileNatGatewayPolicies(fc.mockOvnClient, "gw", "vpc", 4, true, nil, []string{cidr}, nil, ids))
+}
+
+func TestNatGwIPv4BFDInDualStackVPC(t *testing.T) {
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	gw.Spec.Vpc, gw.Spec.Subnet, gw.Spec.BFD.Enabled = "vpc", "ipv4", true
+	vpc := &kubeovnv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc"}}
+	vpc.Status.BFDPort = kubeovnv1.BFDPortStatus{Name: "lrp", IP: "10.0.0.1,fd00::1"}
+	subnet := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "ipv4"}, Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.0.0.0/24"}}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*kubeovnv1.Vpc{vpc}, Subnets: []*kubeovnv1.Subnet{subnet}})
+	require.NoError(t, err)
+	fc.mockOvnClient.EXPECT().FindBFD(gomock.Any()).Return([]ovnnb.BFD{{LogicalPort: "lrp", DstIP: "10.0.0.11", Status: new(ovnnb.BFDStatusUp)}}, nil)
+	up, err := fc.fakeController.natGwBFDUpIPs(gw)
+	require.NoError(t, err)
+	require.True(t, natGwPodHealthy(newActiveBackupTestPod("b", "node", "10.0.0.11", time.Hour), up))
+}
+
+func TestNatGwReplayRetriesFailedReplica(t *testing.T) {
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	gw.Spec.Vpc, gw.Spec.Subnet = "vpc", "gw-subnet"
+	pod := newActiveBackupTestPod("b", "node", "10.0.0.11", time.Hour)
+	pod.Namespace = metav1.NamespaceSystem
+	delete(pod.Annotations, natGwReplayAnnotation)
+	fip := &kubeovnv1.IptablesFIPRule{ObjectMeta: metav1.ObjectMeta{Name: "fip", Labels: map[string]string{util.VpcNatGatewayNameLabel: gw.Name}}, Status: kubeovnv1.IptablesFIPRuleStatus{Ready: true, NatGwDp: gw.Name, V4ip: "192.0.2.10", InternalIP: "10.0.0.3"}}
+	subnet := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: gw.Spec.Subnet}, Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.0.0.0/24", Gateway: "10.0.0.1"}}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}, Vpcs: []*kubeovnv1.Vpc{{ObjectMeta: metav1.ObjectMeta{Name: gw.Spec.Vpc}}}, Subnets: []*kubeovnv1.Subnet{subnet}, IptablesFIPs: []*kubeovnv1.IptablesFIPRule{fip}})
+	require.NoError(t, err)
+	c := fc.fakeController
+	recorder := &natGwExecRecorder{failing: set.New(pod.Name)}
+	c.execRulesInPod = recorder.exec
+	require.ErrorContains(t, c.replayNatGwPod(gw, pod), "replay FIP fip")
+	read := func() *corev1.Pod {
+		p, err := c.config.KubeClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return p
+	}
+	require.False(t, natGwPodHealthy(read(), nil))
+	recorder.failing = nil
+	require.NoError(t, c.replayNatGwPod(gw, pod))
+	require.True(t, natGwPodHealthy(read(), nil))
+	require.Contains(t, recorder.take(), "b floating-ip-add 192.0.2.10,10.0.0.3")
+}
+
+func TestNatGwReferencedSubnetEvents(t *testing.T) {
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	gw.Spec.InternalSubnets = []string{"app"}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}})
+	require.NoError(t, err)
+	c := fc.fakeController
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	defer queue.ShutDown()
+	c.addOrUpdateVpcNatGatewayQueue = queue
+	c.addOrUpdateSubnetQueue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	defer c.addOrUpdateSubnetQueue.ShutDown()
+	c.deleteSubnetQueue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*kubeovnv1.Subnet]())
+	defer c.deleteSubnetQueue.ShutDown()
+	subnet := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "app"}, Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.1.0.0/24"}}
+	updated := subnet.DeepCopy()
+	updated.Spec.CIDRBlock = "10.2.0.0/24"
+	for _, event := range []func(){func() { c.enqueueAddSubnet(subnet) }, func() { c.enqueueUpdateSubnet(subnet, updated) }, func() { c.enqueueDeleteSubnet(updated) }} {
+		event()
+		require.Equal(t, 1, queue.Len())
+		key, _ := queue.Get()
+		require.Equal(t, gw.Name, key)
+		queue.Done(key)
+	}
+	cidrs, missing, err := resolveInternalCIDRs(c.subnetsLister, gw.Spec.InternalSubnets, []string{"10.3.0.0/24"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"app"}, missing)
+	require.Equal(t, []string{"10.3.0.0/24"}, cidrs)
 }

@@ -156,6 +156,7 @@ type Controller struct {
 	updateVpcDnatQueue            workqueue.TypedRateLimitingInterface[string]
 	updateVpcSnatQueue            workqueue.TypedRateLimitingInterface[string]
 	updateVpcSubnetQueue          workqueue.TypedRateLimitingInterface[string]
+	natGwServiceReplayMutex       sync.Mutex
 	vpcNatGwKeyMutex              keymutex.KeyMutex
 	vpcNatGwExecKeyMutex          keymutex.KeyMutex
 	natGwRoleKeyMutex             keymutex.KeyMutex

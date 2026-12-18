@@ -386,6 +386,26 @@ function del_eip() {
     done
 }
 
+# Confirm address removal before HA ownership can pass to another replica.
+function release_eip() {
+    local iface="$EXTERNAL_INTERFACE" rule addr cidr addresses
+    if [ "$EXTERNAL_ATTACHMENT_MODE" = "routed-veth" ]; then
+        iface=lo
+    fi
+    for rule in "$@"; do
+        addr=${rule%%,*}
+        addr=${addr%%/*}
+        # Fail closed on a netlink error. Look up the actual prefix on the
+        # interface, since the external subnet may have changed since eip-add.
+        if ! addresses=$(ip -4 -o addr show dev "$iface" to "$addr/32"); then
+            return 1
+        fi
+        while read -r cidr; do
+            [ -z "$cidr" ] || exec_cmd "ip addr del $cidr dev $iface"
+        done < <(awk '{print $4}' <<< "$addresses")
+    done
+}
+
 # ===== hairpin SNAT =====
 #
 # This covers traffic that this gateway DNAT'd and forwards back out the VPC interface, whether
@@ -3121,6 +3141,9 @@ case $opt in
     eip-del)
         echo "eip-del $*"
         del_eip "$@"
+        ;;
+    eip-release)
+        release_eip "$@"
         ;;
     eip-garp)
         echo "eip-garp $*"

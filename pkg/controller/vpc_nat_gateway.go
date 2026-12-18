@@ -42,7 +42,6 @@ const (
 	natGwInit             = "init"
 	natGwEipAdd           = "eip-add"
 	natGwEipDel           = "eip-del"
-	natGwEipGarp          = "eip-garp"
 	natGwDnatAdd          = "dnat-add"
 	natGwDnatDel          = "dnat-del"
 	natGwSnatAdd          = "snat-add"
@@ -243,6 +242,27 @@ func (c *Controller) handleDelVpcNatGw(key string) error {
 			if err == nil && cm.Data["enable-vpc-nat-gw"] != "false" {
 				return nil
 			}
+		}
+		if err = c.withNatGwRoleLock(gwName, func() error {
+			pods, err := c.listNatGwPods(gw)
+			if err != nil {
+				return err
+			}
+			for _, pod := range pods {
+				if controllerutil.ContainsFinalizer(pod, natGwOwnerFinalizer) {
+					_, addrs, err := c.natGwEipAddrs(gw)
+					if err != nil {
+						return err
+					}
+					if err = c.releaseNatGwOwner(pod, addrs); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			klog.Errorf("failed to release EIPs during shutdown of NAT gateway %s: %v", gwName, err)
+			return err
 		}
 		if err = c.cleanupNatGwHA(gw); err != nil {
 			return err
@@ -851,6 +871,39 @@ func (c *Controller) rejectStaleVpcNatGwQoSGeneration(gw *kubeovnv1.VpcNatGatewa
 }
 
 func (c *Controller) handleInitVpcNatGw(key string) error {
+	if err := c.initVpcNatGwReplicas(key); err != nil {
+		return err
+	}
+	gw, err := c.vpcNatGatewayLister.Get(key)
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !util.IsNatGwActiveBackup(gw) || !gw.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	pods, err := c.listNatGwPods(gw)
+	if err != nil {
+		return err
+	}
+	var retryErr error
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning || natGwPodPendingInit(pod) || natGwReplayReady(pod) {
+			continue
+		}
+		if err := c.replayNatGwPod(gw, pod); err != nil {
+			klog.Errorf("failed to replay NAT gateway %s on %s/%s (%s): %v", key, pod.Namespace, pod.Name, pod.UID, err)
+			retryErr = err
+			continue
+		}
+		c.enqueueAddOrUpdateVpcNatGwByName(key, "replica-replayed")
+	}
+	return retryErr
+}
+
+func (c *Controller) initVpcNatGwReplicas(key string) error {
 	gw, err := c.vpcNatGatewayLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -898,7 +951,7 @@ func (c *Controller) handleInitVpcNatGw(key string) error {
 		}
 		initAny = true
 	}
-	if !initAny {
+	if !initAny || util.IsNatGwActiveBackup(gw) {
 		return nil
 	}
 
@@ -1236,6 +1289,10 @@ func (c *Controller) handleUpdateNatGwSubnetRoute(natGwKey string) error {
 		klog.Error(err)
 		return err
 	}
+	return c.syncNatGwSubnetRoutes(gw, pods)
+}
+
+func (c *Controller) syncNatGwSubnetRoutes(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) error {
 	pod := pods[0]
 
 	v4InternalGw, _, err := c.GetGwBySubnet(gw.Spec.Subnet)

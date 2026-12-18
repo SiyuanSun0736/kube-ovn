@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -310,6 +311,11 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 		return err
 	}
 
+	if gw, err := c.vpcNatGatewayLister.Get(cachedEip.Spec.NatGwDp); err == nil && util.IsNatGwActiveBackup(gw) {
+		if err := c.forgetNatGwEipIntent(gw.Name, addrV4, gwNamespace); err != nil {
+			return err
+		}
+	}
 	// Trigger subnet status update after all operations complete
 	// At this point: IPAM allocated, IptablesEIP CR created with labels+status+finalizer
 	c.updateSubnetStatusQueue.Add(subnet.Name)
@@ -623,6 +629,31 @@ func (c *Controller) GetEip(eipName string) (*kubeovnv1.IptablesEIP, error) {
 	return eip, nil
 }
 
+func (c *Controller) forgetNatGwEipIntent(dp, addr, ns string) error {
+	return c.withNatGwRoleLock(dp, func() error {
+		pods, err := c.listNatGwPodsByName(dp, ns)
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods {
+			if !slices.Contains(strings.Fields(pod.Annotations[natGwEipIntentAnnotation]), addr) {
+				continue
+			}
+			if err := c.updateNatGwOwner(pod, func(p *corev1.Pod) {
+				remaining := slices.DeleteFunc(strings.Fields(p.Annotations[natGwEipIntentAnnotation]), func(value string) bool { return value == addr })
+				if len(remaining) == 0 {
+					delete(p.Annotations, natGwEipIntentAnnotation)
+				} else {
+					p.Annotations[natGwEipIntentAnnotation] = strings.Join(remaining, " ")
+				}
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
 	gw, err := c.vpcNatGatewayLister.Get(dp)
 	if err != nil && !k8serrors.IsNotFound(err) {
@@ -650,12 +681,22 @@ func (c *Controller) createEipInPods(dp, addrV4, ns string, activeOnly bool) err
 	if activeOnly {
 		activePods := make([]*corev1.Pod, 0, 1)
 		for _, pod := range gwPods {
-			if isNatGwActivePod(pod) {
+			if isNatGwActivePod(pod) && slices.Contains(pod.Finalizers, natGwOwnerFinalizer) {
 				activePods = append(activePods, pod)
 			}
 		}
-		if len(activePods) == 0 {
-			return fmt.Errorf("nat gateway %s has no active replica to hold EIP %s", dp, addrV4)
+		if len(activePods) != 1 {
+			return fmt.Errorf("nat gateway %s requires one confirmed active replica to hold EIP %s", dp, addrV4)
+		}
+		// An allocated IP can reach the pod before the EIP status update.
+		// Preserve that address on its owner across a failed update or restart.
+		owner := activePods[0]
+		if !slices.Contains(strings.Fields(owner.Annotations[natGwEipIntentAnnotation]), addrV4) {
+			if err := c.updateNatGwOwner(owner, func(p *corev1.Pod) {
+				p.Annotations[natGwEipIntentAnnotation] = strings.TrimSpace(p.Annotations[natGwEipIntentAnnotation] + " " + addrV4)
+			}); err != nil {
+				return err
+			}
 		}
 		gwPods = activePods
 	}

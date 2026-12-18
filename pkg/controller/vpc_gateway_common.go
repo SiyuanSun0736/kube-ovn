@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	set "k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -123,12 +124,18 @@ func genNatGwConntrackdContainer(image, group string, port int32) corev1.Contain
 }
 
 // resolveInternalCIDRs resolves internal CIDRs from subnet names and direct CIDRs.
-func resolveInternalCIDRs(subnetLister kubeovnv1lister.SubnetLister, subnetNames, directCIDRs []string) []string {
+func resolveInternalCIDRs(subnetLister kubeovnv1lister.SubnetLister, subnetNames, directCIDRs []string) (cidrs, missing []string, err error) {
 	internalCIDRs := make([]string, 0, len(subnetNames)+len(directCIDRs))
 	for _, subnetName := range subnetNames {
 		subnet, err := subnetLister.Get(subnetName)
+		if k8serrors.IsNotFound(err) {
+			missing = append(missing, subnetName)
+			continue
+		}
 		if err != nil {
-			klog.Warningf("failed to get subnet %s: %v", subnetName, err)
+			return nil, nil, fmt.Errorf("read internal subnet %s: %w", subnetName, err)
+		}
+		if !subnet.DeletionTimestamp.IsZero() {
 			continue
 		}
 		if subnet.Spec.CIDRBlock != "" {
@@ -142,7 +149,7 @@ func resolveInternalCIDRs(subnetLister kubeovnv1lister.SubnetLister, subnetNames
 		}
 	}
 	internalCIDRs = append(internalCIDRs, directCIDRs...)
-	return internalCIDRs
+	return internalCIDRs, missing, nil
 }
 
 // reconcileGatewayBFD reconciles OVN BFD entries for a gateway.

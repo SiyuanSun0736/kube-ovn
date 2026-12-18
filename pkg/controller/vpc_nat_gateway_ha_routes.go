@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -47,11 +48,6 @@ func (c *Controller) reconcileNatGwHA(gw *kubeovnv1.VpcNatGateway, pods []*corev
 				return err
 			}
 		}
-		// Only now that the traffic reaches the active replica, take the EIPs from the others
-		if err = c.demoteNatGwStandbyPods(gw, pods, active); err != nil {
-			klog.Errorf("failed to demote the standby instances of nat gw %s: %v", gw.Name, err)
-			return err
-		}
 		return nil
 	})
 }
@@ -64,7 +60,13 @@ func (c *Controller) reconcileNatGwHA(gw *kubeovnv1.VpcNatGateway, pods []*corev
 // active is the only replica the traffic is routed to.
 func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod, active *corev1.Pod) error {
 	// Resolve internal CIDRs from subnet names and direct CIDRs. We'll inject routes to redirect traffic coming from those CIDRs into the VPC NAT gateway.
-	internalCIDRs := resolveInternalCIDRs(c.subnetsLister, gw.Spec.InternalSubnets, gw.Spec.InternalCIDRs)
+	internalCIDRs, missing, err := resolveInternalCIDRs(c.subnetsLister, gw.Spec.InternalSubnets, gw.Spec.InternalCIDRs)
+	if err != nil {
+		return err
+	}
+	if len(missing) != 0 {
+		return fmt.Errorf("NAT gateway %s waiting for internal subnets %v", gw.Name, missing)
+	}
 
 	// Retrieve the VPC in which the gateway is running
 	vpc, err := c.vpcsLister.Get(gw.Spec.Vpc)
@@ -120,8 +122,11 @@ func natGwHANextHops(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) map[string
 }
 
 func natGwPolicyNextHops(gw *kubeovnv1.VpcNatGateway, nextHops map[string]string, active *corev1.Pod) map[string]string {
-	if !util.IsNatGwActiveBackup(gw) || active == nil {
+	if !util.IsNatGwActiveBackup(gw) {
 		return nextHops
+	}
+	if active == nil {
+		return nil
 	}
 	hops := map[string]string{}
 	for _, address := range active.Status.PodIPs {
