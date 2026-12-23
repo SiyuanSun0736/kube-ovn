@@ -59,6 +59,10 @@ func (c *Controller) replayNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod
 			if r.DeletionTimestamp != nil || r.Status.NatGwDp != gw.Name || r.Status.V4ip == "" {
 				return nil
 			}
+			valid, err := c.natGwReplayEIPValid(r.Spec.EIP, gw.Name, r.Status.V4ip)
+			if err != nil || !valid {
+				return err
+			}
 			return c.applyFipToPods(target, gw.Name, r.Status.V4ip, r.Status.InternalIP)
 		})
 		if err != nil {
@@ -84,6 +88,10 @@ func (c *Controller) replayNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod
 			if r.DeletionTimestamp != nil || r.Status.NatGwDp != gw.Name || r.Status.V4ip == "" || r.Spec.Type == kubeovnv1.DnatRuleTypeShare {
 				return nil
 			}
+			valid, err := c.natGwReplayEIPValid(r.Spec.EIP, gw.Name, r.Status.V4ip)
+			if err != nil || !valid {
+				return err
+			}
 			return c.applyDnatToPods(target, gw.Name, r.Status.Protocol, r.Status.V4ip, r.Status.InternalIP, r.Status.ExternalPort, r.Status.InternalPort)
 		})
 		if err != nil {
@@ -106,6 +114,10 @@ func (c *Controller) replayNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod
 			if r.DeletionTimestamp != nil || r.Status.NatGwDp != gw.Name || r.Status.V4ip == "" {
 				return nil
 			}
+			valid, err := c.natGwReplayEIPValid(r.Spec.EIP, gw.Name, r.Status.V4ip)
+			if err != nil || !valid {
+				return err
+			}
 			return c.applySnatToPods(target, gw.Name, r.Status.V4ip, r.Status.InternalCIDR)
 		})
 		if err != nil {
@@ -113,6 +125,9 @@ func (c *Controller) replayNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod
 		}
 	}
 	if err := c.replayNatGwServices(gw, target, opt); err != nil {
+		return err
+	}
+	if err := c.replayNatGwEipQoS(gw, target); err != nil {
 		return err
 	}
 	if err := c.withNatGwReplayLock(gw.Name, func() error { return c.syncNatGwSubnetRoutes(gw, target) }); err != nil {
@@ -132,6 +147,81 @@ func (c *Controller) replayNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod
 	current.Annotations[natGwReplayAnnotation] = instance
 	_, err = c.patchNatGwPodMetadata(before, current)
 	return err
+}
+
+// natGwReplayEIPValid checks the live EIP dependency because a NAT rule can retain its
+// previous status as cleanup identity after its EIP has become unavailable.
+func (c *Controller) natGwReplayEIPValid(name, gateway, address string) (bool, error) {
+	eip, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Get(context.Background(), name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		klog.Warningf("skip replay of NAT binding to missing EIP %s on gateway %s", name, gateway)
+		return false, nil
+	}
+	if err != nil {
+		klog.Errorf("failed to validate EIP %s before replay on gateway %s: %v", name, gateway, err)
+		return false, err
+	}
+	if !eip.DeletionTimestamp.IsZero() || !eip.Status.Ready || eip.Status.IP != address || eip.Spec.NatGwDp != gateway {
+		klog.Warningf("skip replay of NAT binding to unavailable EIP %s on gateway %s", name, gateway)
+		return false, nil
+	}
+	return true, nil
+}
+
+// replayNatGwEipQoS restores per-EIP limits on the replacement before replay completion makes
+// it eligible for ActiveBackup election.
+func (c *Controller) replayNatGwEipQoS(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) error {
+	client := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs()
+	eips, err := client.List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list EIPs for QoS replay on NAT gateway %s: %w", gw.Name, err)
+	}
+	for _, listed := range eips.Items {
+		if listed.Spec.NatGwDp != gw.Name || listed.Status.IP == "" || !listed.DeletionTimestamp.IsZero() {
+			continue
+		}
+		err := c.withNatGwReplayLock(listed.Name, func() error {
+			eip, err := client.Get(context.Background(), listed.Name, metav1.GetOptions{})
+			if k8serrors.IsNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if eip.Spec.NatGwDp != gw.Name || !eip.DeletionTimestamp.IsZero() || eip.Status.IP == "" {
+				return nil
+			}
+			if !eip.Status.Ready || eip.Status.QoSPolicy != eip.Spec.QoSPolicy {
+				return fmt.Errorf("EIP %s on NAT gateway %s has pending configuration", eip.Name, gw.Name)
+			}
+			if eip.Spec.QoSPolicy == "" {
+				return nil
+			}
+			qos, err := c.getAvailableQoSPolicy(eip.Spec.QoSPolicy)
+			if err != nil {
+				return fmt.Errorf("get QoS policy %s for EIP %s on NAT gateway %s: %w", eip.Spec.QoSPolicy, eip.Name, gw.Name, err)
+			}
+			if eip.Labels[util.QoSPolicyUIDLabel] != string(qos.UID) {
+				return fmt.Errorf("EIP %s on NAT gateway %s has stale QoS policy identity", eip.Name, gw.Name)
+			}
+			for _, rule := range qos.Status.BandwidthLimitRules {
+				operation := natGwEipIngressQoSAdd
+				if rule.Direction == kubeovnv1.QoSDirectionEgress {
+					operation = natGwEipEgressQoSAdd
+				}
+				value := fmt.Sprintf("%s,%d,%s,%s", eip.Status.IP, rule.Priority, rule.RateMax, rule.BurstMax)
+				if err := c.execNatGwRulesInPods(pods, operation, []string{value}); err != nil {
+					klog.Errorf("failed to replay %s QoS for EIP %s on NAT gateway %s: %v", rule.Direction, eip.Name, gw.Name, err)
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("replay QoS for EIP %s on NAT gateway %s: %w", listed.Name, gw.Name, err)
+		}
+	}
+	return nil
 }
 
 func (c *Controller) withNatGwReplayLock(key string, fn func() error) error {
@@ -167,6 +257,15 @@ func (c *Controller) replayNatGwServices(gw *kubeovnv1.VpcNatGateway, pods []*co
 		r := &records.Items[i]
 		if r.DeletionTimestamp != nil || r.Spec.Type != kubeovnv1.DnatRuleTypeShare || !util.IsNftableLbSvcRecord(r.Labels) {
 			continue
+		}
+		if r.Spec.EIP != "" {
+			valid, err := c.natGwReplayEIPValid(r.Spec.EIP, gw.Name, r.Status.V4ip)
+			if err != nil {
+				return err
+			}
+			if !valid {
+				continue
+			}
 		}
 		owner := util.NftableLbSvcOwnerKey(r.Labels)
 		if !r.Status.Ready {

@@ -655,21 +655,15 @@ func (c *Controller) forgetNatGwEipIntent(dp, addr, ns string) error {
 }
 
 func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
-	gw, err := c.vpcNatGatewayLister.Get(dp)
-	if err != nil && !k8serrors.IsNotFound(err) {
-		return err
-	}
-	if err == nil && util.IsNatGwHAMode(gw) {
-		return c.withNatGwRoleLock(dp, func() error {
-			fresh, getErr := c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Get(context.Background(), dp, metav1.GetOptions{})
-			if getErr != nil {
-				klog.Errorf("failed to get NAT gateway %s before EIP add: %v", dp, getErr)
-				return getErr
-			}
-			return c.createEipInPods(dp, addrV4, ns, util.IsNatGwActiveBackup(fresh))
-		})
-	}
-	return c.createEipInPods(dp, addrV4, ns, false)
+	return c.withNatGwRoleLock(dp, func() error {
+		fresh, err := c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Get(context.Background(), dp, metav1.GetOptions{})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			klog.Errorf("failed to get NAT gateway %s before EIP add: %v", dp, err)
+			return err
+		}
+		activeOnly := err == nil && util.IsNatGwActiveBackup(fresh)
+		return c.createEipInPods(dp, addrV4, ns, activeOnly)
+	})
 }
 
 func (c *Controller) createEipInPods(dp, addrV4, ns string, activeOnly bool) error {

@@ -528,9 +528,10 @@ func TestNatGwReplayRetriesFailedReplica(t *testing.T) {
 	pod := newActiveBackupTestPod("b", "node", "10.0.0.11", time.Hour)
 	pod.Namespace = metav1.NamespaceSystem
 	delete(pod.Annotations, natGwReplayAnnotation)
-	fip := &kubeovnv1.IptablesFIPRule{ObjectMeta: metav1.ObjectMeta{Name: "fip", Labels: map[string]string{util.VpcNatGatewayNameLabel: gw.Name}}, Status: kubeovnv1.IptablesFIPRuleStatus{Ready: true, NatGwDp: gw.Name, V4ip: "192.0.2.10", InternalIP: "10.0.0.3"}}
+	fip := &kubeovnv1.IptablesFIPRule{ObjectMeta: metav1.ObjectMeta{Name: "fip", Labels: map[string]string{util.VpcNatGatewayNameLabel: gw.Name}}, Spec: kubeovnv1.IptablesFIPRuleSpec{EIP: "eip"}, Status: kubeovnv1.IptablesFIPRuleStatus{Ready: true, NatGwDp: gw.Name, V4ip: "192.0.2.10", InternalIP: "10.0.0.3"}}
+	eip := &kubeovnv1.IptablesEIP{ObjectMeta: metav1.ObjectMeta{Name: "eip"}, Spec: kubeovnv1.IptablesEIPSpec{NatGwDp: gw.Name}, Status: kubeovnv1.IptablesEIPStatus{Ready: true, IP: "192.0.2.10"}}
 	subnet := &kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: gw.Spec.Subnet}, Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.0.0.0/24", Gateway: "10.0.0.1"}}
-	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}, Vpcs: []*kubeovnv1.Vpc{{ObjectMeta: metav1.ObjectMeta{Name: gw.Spec.Vpc}}}, Subnets: []*kubeovnv1.Subnet{subnet}, IptablesFIPs: []*kubeovnv1.IptablesFIPRule{fip}})
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}, Vpcs: []*kubeovnv1.Vpc{{ObjectMeta: metav1.ObjectMeta{Name: gw.Spec.Vpc}}}, Subnets: []*kubeovnv1.Subnet{subnet}, IptablesEIPs: []*kubeovnv1.IptablesEIP{eip}, IptablesFIPs: []*kubeovnv1.IptablesFIPRule{fip}})
 	require.NoError(t, err)
 	c := fc.fakeController
 	recorder := &natGwExecRecorder{failing: set.New(pod.Name)}
@@ -546,6 +547,67 @@ func TestNatGwReplayRetriesFailedReplica(t *testing.T) {
 	require.NoError(t, c.replayNatGwPod(gw, pod))
 	require.True(t, natGwPodHealthy(read(), nil))
 	require.Contains(t, recorder.take(), "b floating-ip-add 192.0.2.10,10.0.0.3")
+}
+
+func TestNatGwReplaySkipsUnavailableEIP(t *testing.T) {
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{})
+	require.NoError(t, err)
+	valid, err := fc.fakeController.natGwReplayEIPValid("missing", "gw", "192.0.2.10")
+	require.NoError(t, err)
+	require.False(t, valid)
+}
+
+func TestNatGwReplayRestoresPerEipQoS(t *testing.T) {
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
+	pod := newActiveBackupTestPod("replacement", "node", "10.0.0.10", time.Hour)
+	qos := &kubeovnv1.QoSPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "qos", UID: "qos-uid"},
+		Status: kubeovnv1.QoSPolicyStatus{BandwidthLimitRules: kubeovnv1.QoSPolicyBandwidthLimitRules{
+			{Name: "in", Direction: kubeovnv1.QoSDirectionIngress, Priority: 10, RateMax: "10mbit", BurstMax: "1mb"},
+			{Name: "out", Direction: kubeovnv1.QoSDirectionEgress, Priority: 20, RateMax: "20mbit", BurstMax: "2mb"},
+		}},
+	}
+	eip := &kubeovnv1.IptablesEIP{
+		ObjectMeta: metav1.ObjectMeta{Name: "eip", Labels: map[string]string{util.QoSPolicyUIDLabel: string(qos.UID)}},
+		Spec:       kubeovnv1.IptablesEIPSpec{NatGwDp: gw.Name, QoSPolicy: qos.Name},
+		Status:     kubeovnv1.IptablesEIPStatus{Ready: true, IP: "192.0.2.10", QoSPolicy: qos.Name},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Pods:         []*corev1.Pod{pod},
+		QoSPolicies:  []*kubeovnv1.QoSPolicy{qos},
+		IptablesEIPs: []*kubeovnv1.IptablesEIP{eip},
+	})
+	require.NoError(t, err)
+	recorder := &natGwExecRecorder{}
+	fc.fakeController.execRulesInPod = recorder.exec
+	require.NoError(t, fc.fakeController.replayNatGwEipQoS(gw, []*corev1.Pod{pod}))
+	require.Equal(t, []string{
+		"replacement eip-ingress-qos-add 192.0.2.10,10,10mbit,1mb",
+		"replacement eip-egress-qos-add 192.0.2.10,20,20mbit,2mb",
+	}, recorder.take())
+}
+
+func TestNatGwEipAddUsesFreshModeUnderRoleLock(t *testing.T) {
+	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveActive)
+	a := newActiveBackupTestPod("a", "node-a", "10.0.0.10", time.Hour)
+	b := newActiveBackupTestPod("b", "node-b", "10.0.0.11", time.Hour)
+	a.Namespace, b.Namespace = metav1.NamespaceSystem, metav1.NamespaceSystem
+	for _, pod := range []*corev1.Pod{a, b} {
+		pod.Labels["app"] = util.GenNatGwName(gw.Name)
+	}
+	a.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleActive
+	a.Finalizers = []string{natGwOwnerFinalizer}
+	b.Annotations[util.VpcNatGatewayActiveAnnotation] = natGwRoleStandby
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{a, b}, VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}})
+	require.NoError(t, err)
+	fresh := gw.DeepCopy()
+	fresh.Spec.HAMode = kubeovnv1.VpcNatGatewayHAModeActiveBackup
+	_, err = fc.fakeController.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Update(t.Context(), fresh, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	recorder := &natGwExecRecorder{}
+	fc.fakeController.execRulesInPod = recorder.exec
+	require.NoError(t, fc.fakeController.createEipInPod(gw.Name, "192.0.2.10/24", metav1.NamespaceSystem))
+	require.Equal(t, []string{"a eip-add 192.0.2.10/24"}, recorder.take())
 }
 
 func TestNatGwReferencedSubnetEvents(t *testing.T) {

@@ -64,8 +64,11 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway
 	if err != nil {
 		return err
 	}
+	var missingSubnetErr error
 	if len(missing) != 0 {
-		return fmt.Errorf("NAT gateway %s waiting for internal subnets %v", gw.Name, missing)
+		// Reconcile with the CIDRs that still exist before retrying. A deleted subnet must
+		// stop contributing its old reroute/drop policy even while another selector is absent.
+		missingSubnetErr = fmt.Errorf("NAT gateway %s waiting for internal subnets %v", gw.Name, missing)
 	}
 
 	// Retrieve the VPC in which the gateway is running
@@ -98,8 +101,7 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway
 			return err
 		}
 	}
-
-	return nil
+	return missingSubnetErr
 }
 
 func natGwHANextHops(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) map[string]string {
