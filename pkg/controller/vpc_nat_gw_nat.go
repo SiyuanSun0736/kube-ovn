@@ -2382,6 +2382,7 @@ func (c *Controller) deleteFipInPod(dp, v4ip, internalIP string) error {
 
 // createDnatInPod 向指定的 VPC NAT 网关 Pod 下发创建 DNAT 规则指令（无状态模式下规整端口并路由至 stateless-dnat-add）。
 func (c *Controller) createDnatInPod(dp, protocol, v4ip, internalIP, externalPort, internalPort string) error {
+	protocol = strings.ToLower(protocol)
 	gwPods, err := c.getNatGwPods(dp, c.natGwNamespaceByName(dp), false)
 	if err != nil {
 		klog.Errorf("failed to get nat gw pods, %v", err)
@@ -2391,7 +2392,6 @@ func (c *Controller) createDnatInPod(dp, protocol, v4ip, internalIP, externalPor
 }
 
 func (c *Controller) applyDnatToPods(gwPods []*corev1.Pod, dp, protocol, v4ip, internalIP, externalPort, internalPort string) error {
-	protocol = strings.ToLower(protocol)
 	operation, err := c.natGatewayOperation(dp, natGwDnatAdd)
 	if err != nil {
 		klog.Errorf("gateway %s operation %s: %v", dp, natGwDnatAdd, err)

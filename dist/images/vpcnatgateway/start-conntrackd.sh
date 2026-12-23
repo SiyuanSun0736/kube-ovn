@@ -68,11 +68,22 @@ fi
 
 echo "synchronizing conntrack entries from $SYNC_IP over $SYNC_GROUP:$SYNC_PORT on $SYNC_INTERFACE"
 
-# Pick the same iptables backend as nat-gateway.sh so that both write to the same rule set.
-iptables_cmd=$(which iptables)
-if iptables-legacy -t nat -S INPUT 1 2>/dev/null >/dev/null; then
-    iptables_cmd=$(which iptables-legacy)
+# Use the same iptables backend as nat-gateway.sh.
+iptables_cmd=$(which iptables 2>/dev/null || true)
+if [ -z "$iptables_cmd" ]; then
+    >&2 echo "Error: iptables is not available"
+    exit 1
 fi
+
+iptables_version=$("$iptables_cmd" --version 2>&1 || true)
+case "$iptables_version" in
+    *"(nf_tables)"*)
+        ;;
+    *)
+        >&2 echo "Error: iptables-nft is required, got: $iptables_version"
+        exit 1
+        ;;
+esac
 
 # Insert a rule once, at the head of its chain.
 function ensure_rule() {
