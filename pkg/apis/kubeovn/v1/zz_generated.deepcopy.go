@@ -2886,10 +2886,6 @@ func (in *VpcNatGatewaySpec) DeepCopyInto(out *VpcNatGatewaySpec) {
 		in, out := &in.InternalSubnets, &out.InternalSubnets
 		*out = append([]string(nil), *in...)
 	}
-	if in.InternalCIDRs != nil {
-		in, out := &in.InternalCIDRs, &out.InternalCIDRs
-		*out = append([]string(nil), *in...)
-	}
 	if in.Selector != nil {
 		in, out := &in.Selector, &out.Selector
 		*out = make([]string, len(*in))

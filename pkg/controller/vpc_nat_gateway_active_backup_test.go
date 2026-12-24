@@ -612,8 +612,15 @@ func TestNatGwEipAddUsesFreshModeUnderRoleLock(t *testing.T) {
 
 func TestNatGwReferencedSubnetEvents(t *testing.T) {
 	gw := newActiveBackupTestGateway(kubeovnv1.VpcNatGatewayHAModeActiveBackup)
-	gw.Spec.InternalSubnets = []string{"app"}
-	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw}})
+	gw.Spec.InternalSubnets = []string{"app", "dual-stack"}
+	dualStack := &kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: "dual-stack"},
+		Spec:       kubeovnv1.SubnetSpec{CIDRBlock: "10.3.0.0/24,fd00:3::/64"},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw},
+		Subnets:        []*kubeovnv1.Subnet{dualStack},
+	})
 	require.NoError(t, err)
 	c := fc.fakeController
 	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
@@ -633,8 +640,8 @@ func TestNatGwReferencedSubnetEvents(t *testing.T) {
 		require.Equal(t, gw.Name, key)
 		queue.Done(key)
 	}
-	cidrs, missing, err := resolveInternalCIDRs(c.subnetsLister, gw.Spec.InternalSubnets, []string{"10.3.0.0/24"})
+	cidrs, missing, err := resolveInternalCIDRs(c.subnetsLister, gw.Spec.InternalSubnets)
 	require.NoError(t, err)
 	require.Equal(t, []string{"app"}, missing)
-	require.Equal(t, []string{"10.3.0.0/24"}, cidrs)
+	require.Equal(t, []string{"10.3.0.0/24", "fd00:3::/64"}, cidrs)
 }

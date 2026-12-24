@@ -70,9 +70,8 @@ type VpcNatGatewaySpec struct {
 	// +kubebuilder:default=ActiveActive
 	// +kubebuilder:validation:Enum=ActiveActive;ActiveBackup
 	HAMode VpcNatGatewayHAMode `json:"haMode,omitempty"`
-	// Internal subnet names and CIDRs used for OVN route injection.
+	// Names of subnets whose CIDRs are used as source prefixes in OVN policies routing traffic to this NAT gateway.
 	InternalSubnets []string `json:"internalSubnets,omitempty"`
-	InternalCIDRs   []string `json:"internalCIDRs,omitempty"`
 	// Static routes for the NAT gateway
 	Routes []Route `json:"routes"`
 	// Disable default EIP assignment
