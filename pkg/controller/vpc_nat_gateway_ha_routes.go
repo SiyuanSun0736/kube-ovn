@@ -59,8 +59,7 @@ func (c *Controller) reconcileNatGwHA(gw *kubeovnv1.VpcNatGateway, pods []*corev
 // pods must be the freshly read gateway Pods, see Controller.listNatGwPods. In ActiveBackup mode,
 // active is the only replica the traffic is routed to.
 func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod, active *corev1.Pod) error {
-	// Resolve internal CIDRs from subnet names and direct CIDRs. We'll inject routes to redirect traffic coming from those CIDRs into the VPC NAT gateway.
-	internalCIDRs, missing, err := resolveInternalCIDRs(c.subnetsLister, gw.Spec.InternalSubnets, gw.Spec.InternalCIDRs)
+	internalCIDRs, missing, err := resolveInternalCIDRs(c.subnetsLister, gw.Spec.InternalSubnets)
 	if err != nil {
 		return err
 	}

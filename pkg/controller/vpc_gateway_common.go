@@ -123,9 +123,9 @@ func genNatGwConntrackdContainer(image, group string, port int32) corev1.Contain
 	}
 }
 
-// resolveInternalCIDRs resolves internal CIDRs from subnet names and direct CIDRs.
-func resolveInternalCIDRs(subnetLister kubeovnv1lister.SubnetLister, subnetNames, directCIDRs []string) (cidrs, missing []string, err error) {
-	internalCIDRs := make([]string, 0, len(subnetNames)+len(directCIDRs))
+// resolveInternalCIDRs returns the IPv4 and IPv6 CIDRs of the named subnets and lists any missing subnets.
+func resolveInternalCIDRs(subnetLister kubeovnv1lister.SubnetLister, subnetNames []string) (cidrs, missing []string, err error) {
+	cidrs = make([]string, 0, len(subnetNames))
 	for _, subnetName := range subnetNames {
 		subnet, err := subnetLister.Get(subnetName)
 		if k8serrors.IsNotFound(err) {
@@ -141,15 +141,14 @@ func resolveInternalCIDRs(subnetLister kubeovnv1lister.SubnetLister, subnetNames
 		if subnet.Spec.CIDRBlock != "" {
 			v4CIDR, v6CIDR := util.SplitStringIP(subnet.Spec.CIDRBlock)
 			if v4CIDR != "" {
-				internalCIDRs = append(internalCIDRs, v4CIDR)
+				cidrs = append(cidrs, v4CIDR)
 			}
 			if v6CIDR != "" {
-				internalCIDRs = append(internalCIDRs, v6CIDR)
+				cidrs = append(cidrs, v6CIDR)
 			}
 		}
 	}
-	internalCIDRs = append(internalCIDRs, directCIDRs...)
-	return internalCIDRs, missing, nil
+	return cidrs, missing, nil
 }
 
 // reconcileGatewayBFD reconciles OVN BFD entries for a gateway.
