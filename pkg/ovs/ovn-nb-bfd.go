@@ -8,6 +8,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/cache"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -182,6 +183,20 @@ func (c *OVNNbClient) MonitorBFD() {
 	})
 }
 
+func (c *OVNNbClient) OnNatGwBFDStatusChange(handler func(gateway string)) {
+	c.ovsDbClient.Cache().AddEventHandler(&cache.EventHandlerFuncs{
+		UpdateFunc: func(tableName string, oldModel, newModel model.Model) {
+			if tableName != ovnnb.BFDTable {
+				return
+			}
+			oldBFD, newBFD := oldModel.(*ovnnb.BFD), newModel.(*ovnnb.BFD)
+			if gateway := newBFD.ExternalIDs[ExternalIDVpcNatGateway]; gateway != "" && !ptr.Equal(oldBFD.Status, newBFD.Status) {
+				handler(gateway)
+			}
+		},
+	})
+}
+
 func (c *OVNNbClient) isLrpBfdUp(lrpName, dstIP string) (bool, error) {
 	bfdList, err := c.ListBFDs(lrpName, dstIP)
 	if err != nil {
@@ -214,7 +229,7 @@ func (c *OVNNbClient) bfdAddL3HAHandler(table string, model model.Model) {
 	}
 
 	bfd := model.(*ovnnb.BFD)
-	if bfd.ExternalIDs[ExternalIDVpcEgressGateway] != "" {
+	if bfd.ExternalIDs[ExternalIDVpcEgressGateway] != "" || bfd.ExternalIDs[ExternalIDVpcNatGateway] != "" {
 		return
 	}
 
@@ -249,7 +264,7 @@ func (c *OVNNbClient) bfdUpdateL3HAHandler(table string, oldModel, newModel mode
 	oldBfd := oldModel.(*ovnnb.BFD)
 	newBfd := newModel.(*ovnnb.BFD)
 
-	if newBfd.ExternalIDs[ExternalIDVpcEgressGateway] != "" {
+	if newBfd.ExternalIDs[ExternalIDVpcEgressGateway] != "" || newBfd.ExternalIDs[ExternalIDVpcNatGateway] != "" {
 		return
 	}
 	if oldBfd.Status == nil || newBfd.Status == nil {
@@ -365,7 +380,7 @@ func (c *OVNNbClient) bfdDelL3HAHandler(table string, model model.Model) {
 		return
 	}
 	bfd := model.(*ovnnb.BFD)
-	if bfd.ExternalIDs[ExternalIDVpcEgressGateway] != "" {
+	if bfd.ExternalIDs[ExternalIDVpcEgressGateway] != "" || bfd.ExternalIDs[ExternalIDVpcNatGateway] != "" {
 		return
 	}
 	klog.Infof("lrp %s del BFD to dst ip %s", bfd.LogicalPort, bfd.DstIP)

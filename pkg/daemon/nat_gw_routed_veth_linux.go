@@ -204,7 +204,7 @@ func (c *Controller) reconcileRoutedVethPods() {
 	hadTransientError := false
 
 	for _, pod := range pods {
-		if pod.Spec.NodeName == c.config.NodeName && util.IsNatGwDraining(pod) {
+		if util.NatGwPodHoldsEIPs(pod) && pod.Spec.NodeName == c.config.NodeName && util.IsNatGwDraining(pod) {
 			ips := make(map[string]bool)
 			for _, ip := range eipsByGw[pod.Labels[util.VpcNatGatewayNameLabel]] {
 				ips[ip] = true
@@ -226,6 +226,9 @@ func (c *Controller) reconcileRoutedVethPods() {
 		}
 
 		gwEIPs := eipsByGw[natGwName]
+		if !util.NatGwPodHoldsEIPs(pod) {
+			gwEIPs = nil
+		}
 		routes, err := c.reconcileRoutedVethPod(pod, gwEIPs)
 		if err != nil {
 			klog.Errorf("routed-veth: failed to reconcile pod %s/%s (gw=%s): %v", pod.Namespace, pod.Name, natGwName, err)

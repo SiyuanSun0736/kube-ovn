@@ -2080,6 +2080,10 @@ func (c *Controller) createFipInPod(dp, v4ip, internalIP string) error {
 		klog.Error(err)
 		return err
 	}
+	return c.applyFipToPods(gwPods, dp, v4ip, internalIP)
+}
+
+func (c *Controller) applyFipToPods(gwPods []*corev1.Pod, dp, v4ip, internalIP string) error {
 	var addRules []string
 	rule := fmt.Sprintf("%s,%s", v4ip, internalIP)
 	addRules = append(addRules, rule)
@@ -2384,6 +2388,10 @@ func (c *Controller) createDnatInPod(dp, protocol, v4ip, internalIP, externalPor
 		klog.Errorf("failed to get nat gw pods, %v", err)
 		return err
 	}
+	return c.applyDnatToPods(gwPods, dp, protocol, v4ip, internalIP, externalPort, internalPort)
+}
+
+func (c *Controller) applyDnatToPods(gwPods []*corev1.Pod, dp, protocol, v4ip, internalIP, externalPort, internalPort string) error {
 	operation, err := c.natGatewayOperation(dp, natGwDnatAdd)
 	if err != nil {
 		klog.Errorf("gateway %s operation %s: %v", dp, natGwDnatAdd, err)
@@ -2449,6 +2457,10 @@ func (c *Controller) createSnatInPod(dp, v4ip, internalCIDR string) error {
 		klog.Errorf("failed to get nat gw pods, %v", err)
 		return err
 	}
+	return c.applySnatToPods(gwPods, dp, v4ip, internalCIDR)
+}
+
+func (c *Controller) applySnatToPods(gwPods []*corev1.Pod, dp, v4ip, internalCIDR string) error {
 	var rules []string
 	rule := fmt.Sprintf("%s,%s", v4ip, internalCIDR)
 
